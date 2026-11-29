@@ -247,7 +247,7 @@ describe("DesktopAutotypeMvpService", () => {
       expect(global.ipc.autofill.autotypeMvp.toggle).not.toHaveBeenCalledWith(false);
     });
 
-    it("should not toggle autotype on when both feature flags are disabled", async () => {
+    it("should toggle autotype on regardless of the feature flag state", async () => {
       autotypeEnabledSubject.next(true);
       mvpFeatureFlagSubject.next(false);
       gaFeatureFlagSubject.next(false);
@@ -257,39 +257,10 @@ describe("DesktopAutotypeMvpService", () => {
       // Allow observables to emit
       await new Promise((resolve) => setTimeout(resolve, 0));
 
-      // Off/Off resolves to `Off`, so the MVP hotkey must not be armed
-      expect(global.ipc.autofill.autotypeMvp.toggle).toHaveBeenCalledWith(false);
-      expect(global.ipc.autofill.autotypeMvp.toggle).not.toHaveBeenCalledWith(true);
-    });
-
-    it("should not toggle autotype on when both the MVP and GA feature flags are enabled", async () => {
-      autotypeEnabledSubject.next(true);
-      mvpFeatureFlagSubject.next(true);
-      gaFeatureFlagSubject.next(true);
-
-      await service.init();
-
-      // Allow observables to emit
-      await new Promise((resolve) => setTimeout(resolve, 0));
-
-      // Both flags on resolves to `Off`, so the MVP hotkey must not be armed
-      expect(global.ipc.autofill.autotypeMvp.toggle).toHaveBeenCalledWith(false);
-      expect(global.ipc.autofill.autotypeMvp.toggle).not.toHaveBeenCalledWith(true);
-    });
-
-    it("should not toggle autotype on when only the GA feature flag is enabled", async () => {
-      autotypeEnabledSubject.next(true);
-      mvpFeatureFlagSubject.next(false);
-      gaFeatureFlagSubject.next(true);
-
-      await service.init();
-
-      // Allow observables to emit
-      await new Promise((resolve) => setTimeout(resolve, 0));
-
-      // GA-only resolves to `Ga`, not `Mvp` — the MVP hotkey must stay off
-      expect(global.ipc.autofill.autotypeMvp.toggle).toHaveBeenCalledWith(false);
-      expect(global.ipc.autofill.autotypeMvp.toggle).not.toHaveBeenCalledWith(true);
+      // This fork does not gate autotype on the server feature flag state; the vault is
+      // unlocked and the user setting is on, so the MVP hotkey must be armed
+      expect(global.ipc.autofill.autotypeMvp.toggle).toHaveBeenCalledWith(true);
+      expect(global.ipc.autofill.autotypeMvp.toggle).not.toHaveBeenCalledWith(false);
     });
 
     it("should enable autotype when policy is true and user setting is null", async () => {

@@ -15,14 +15,10 @@ import {
   takeUntil,
 } from "rxjs";
 
-import { Account, AccountService } from "@bitwarden/common/auth/abstractions/account.service";
+import { AccountService } from "@bitwarden/common/auth/abstractions/account.service";
 import { AuthService } from "@bitwarden/common/auth/abstractions/auth.service";
 import { AuthenticationStatus } from "@bitwarden/common/auth/enums/authentication-status";
-import { BillingAccountProfileStateService } from "@bitwarden/common/billing/abstractions";
-import { AutotypeFeatureFlagState } from "@bitwarden/common/desktop-native/enums/autotype-feature-flag-state.enum";
-import { autotypeFeatureFlagState$ } from "@bitwarden/common/desktop-native/services/autotype-feature-flags";
 import { DeviceType } from "@bitwarden/common/enums";
-import { ConfigService } from "@bitwarden/common/platform/abstractions/config/config.service";
 import { PlatformUtilsService } from "@bitwarden/common/platform/abstractions/platform-utils.service";
 import {
   GlobalStateProvider,
@@ -70,9 +66,6 @@ export class DesktopAutotypeMvpService implements OnDestroy {
     AUTOTYPE_KEYBOARD_SHORTCUT,
   );
 
-  // if the user's account is Premium
-  private readonly isPremiumAccount$: Observable<boolean>;
-
   // The enabled/disabled state from the user settings menu
   autotypeEnabledUserSetting$: Observable<boolean> = of(false);
 
@@ -84,24 +77,13 @@ export class DesktopAutotypeMvpService implements OnDestroy {
     private accountService: AccountService,
     private authService: AuthService,
     private cipherService: CipherService,
-    private configService: ConfigService,
     private globalStateProvider: GlobalStateProvider,
     private platformUtilsService: PlatformUtilsService,
-    private billingAccountProfileStateService: BillingAccountProfileStateService,
     private desktopAutotypePolicy: DesktopAutotypeDefaultSettingPolicy,
     private logService: LogService,
   ) {
     this.autotypeEnabledUserSetting$ = this.autotypeEnabledState.state$.pipe(
       map((enabled) => enabled ?? false),
-      distinctUntilChanged(), // Only emit when the boolean result changes
-      takeUntil(this.destroy$),
-    );
-
-    this.isPremiumAccount$ = this.accountService.activeAccount$.pipe(
-      filter((account): account is Account => !!account),
-      switchMap((account) =>
-        this.billingAccountProfileStateService.hasPremiumFromAnySource$(account.id),
-      ),
       distinctUntilChanged(), // Only emit when the boolean result changes
       takeUntil(this.destroy$),
     );
@@ -173,25 +155,20 @@ export class DesktopAutotypeMvpService implements OnDestroy {
   }
 
   // Returns an observable that represents whether autotype is enabled for the current user.
+  //
+  // Unlike the upstream MVP this fork does not gate on the server feature flag or a
+  // Premium subscription, so autotype activates whenever the user has enabled the
+  // setting and the vault is unlocked.
   private get autotypeFeatureEnabled$(): Observable<boolean> {
     return combineLatest([
       // if the user has enabled the setting
       this.autotypeEnabledUserSetting$,
-      // if the feature flag is set
-      autotypeFeatureFlagState$(this.configService).pipe(
-        map((state) => state === AutotypeFeatureFlagState.Mvp),
-      ),
       // if there is an active account with an unlocked vault
       this.authService.activeAccountStatus$,
-      // if the active user's account is Premium
-      this.isPremiumAccount$,
     ]).pipe(
       map(
-        ([settingsEnabled, ffEnabled, authStatus, isPremiumAcct]) =>
-          settingsEnabled &&
-          ffEnabled &&
-          authStatus === AuthenticationStatus.Unlocked &&
-          isPremiumAcct,
+        ([settingsEnabled, authStatus]) =>
+          settingsEnabled && authStatus === AuthenticationStatus.Unlocked,
       ),
       distinctUntilChanged(), // Only emit when the boolean result changes
       takeUntil(this.destroy$),

@@ -281,12 +281,15 @@ export class SettingsDialogComponent implements OnInit {
   async ngOnInit() {
     void this.loadPasskeyProviderSetting();
 
-    // Autotype is for Windows and macOS
+    // Autotype is for Windows and macOS. Unlike upstream, this fork always shows the MVP
+    // autotype setting on those platforms instead of gating it on the server feature flag;
+    // the GA control remains flag-driven.
     if (this.isWindows || this.isMac) {
+      this.showEnableAutotype.set(true);
+
       autotypeFeatureFlagState$(this.configService)
         .pipe(takeUntilDestroyed(this.destroyRef))
         .subscribe((state) => {
-          this.showEnableAutotype.set(state === AutotypeFeatureFlagState.Mvp);
           this.showEnableAutotypeGa.set(state === AutotypeFeatureFlagState.Ga);
         });
     }

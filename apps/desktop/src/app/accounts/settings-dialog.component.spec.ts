@@ -1326,31 +1326,32 @@ describe("SettingsDialogComponent", () => {
         ).not.toBeNull();
       });
 
-      it("hides the enable autotype control when the feature flag is disabled", async () => {
-        // The top-level `beforeEach` already mocks every feature flag as false.
+      it("shows the enable autotype control when the feature flag is disabled", async () => {
+        // The top-level `beforeEach` already mocks every feature flag as false. This fork
+        // shows the MVP autotype setting regardless of the server feature flag state.
         await component.ngOnInit();
         fixture.detectChanges();
 
-        expect((component as any).showEnableAutotype()).toBe(false);
+        expect((component as any).showEnableAutotype()).toBe(true);
         expect(
           fixture.debugElement.query(By.css("input[formControlName='enableAutotype']")),
-        ).toBeNull();
+        ).not.toBeNull();
       });
 
-      it("hides the enable autotype control when only the GA flag is enabled", async () => {
+      it("shows the enable autotype control when only the GA flag is enabled", async () => {
         mockAutotypeFlags(false, true);
         await component.ngOnInit();
         fixture.detectChanges();
 
-        expect((component as any).showEnableAutotype()).toBe(false);
+        expect((component as any).showEnableAutotype()).toBe(true);
       });
 
-      it("hides the enable autotype control when both the MVP and GA flags are enabled", async () => {
+      it("shows the enable autotype control when both the MVP and GA flags are enabled", async () => {
         mockAutotypeFlags(true, true);
         await component.ngOnInit();
         fixture.detectChanges();
 
-        expect((component as any).showEnableAutotype()).toBe(false);
+        expect((component as any).showEnableAutotype()).toBe(true);
       });
 
       it("shows the enable autotype GA control when the GA flag is enabled", async () => {
