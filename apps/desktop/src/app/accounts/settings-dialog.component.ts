@@ -281,8 +281,8 @@ export class SettingsDialogComponent implements OnInit {
   async ngOnInit() {
     void this.loadPasskeyProviderSetting();
 
-    // Autotype is for Windows initially
-    if (this.isWindows) {
+    // Autotype is for Windows and macOS
+    if (this.isWindows || this.isMac) {
       autotypeFeatureFlagState$(this.configService)
         .pipe(takeUntilDestroyed(this.destroyRef))
         .subscribe((state) => {

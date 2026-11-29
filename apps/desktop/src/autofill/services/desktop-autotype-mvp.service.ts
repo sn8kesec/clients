@@ -113,8 +113,9 @@ export class DesktopAutotypeMvpService implements OnDestroy {
   }
 
   async init() {
-    // Currently Autotype is only supported for Windows
-    if (this.platformUtilsService.getDevice() !== DeviceType.WindowsDesktop) {
+    // Autotype is supported for Windows and macOS
+    const device = this.platformUtilsService.getDevice();
+    if (device !== DeviceType.WindowsDesktop && device !== DeviceType.MacOsDesktop) {
       return;
     }
 
