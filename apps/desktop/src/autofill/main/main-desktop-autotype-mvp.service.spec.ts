@@ -381,17 +381,20 @@ describe("MainDesktopAutotypeMvpService", () => {
       expect(autotype_mvp.typeInput).toHaveBeenCalledTimes(1);
     });
 
-    it("should catch and report native typeInput errors instead of throwing", () => {
+    it("should catch and report native typeInput errors instead of throwing", async () => {
       (autotype_mvp.getForegroundWindowTitle as jest.Mock).mockReturnValue("Notepad");
-      (autotype_mvp.typeInput as jest.Mock).mockImplementation(() => {
-        throw new Error("Autotype cancelled: the focused element is not a text field.");
-      });
+      (autotype_mvp.typeInput as jest.Mock).mockImplementationOnce(() =>
+        Promise.reject(new Error("Autotype cancelled: the focused element is not a text field.")),
+      );
       const requestId = pressAutotypeShortcut();
 
       const executeHandler = ipcHandlers.get(AUTOTYPE_MVP_IPC_CHANNELS.EXECUTE);
       expect(() =>
         executeHandler({}, { requestId, username: "user", password: "pass" }),
       ).not.toThrow();
+
+      // The EXECUTE handler is fire-and-forget; let the rejection reach the catch block.
+      await Promise.resolve();
 
       expect(mockLogService.error).toHaveBeenCalledWith(
         "Autotype cancelled: the focused element is not a text field.",
@@ -483,6 +486,34 @@ describe("MainDesktopAutotypeMvpService", () => {
         AUTOTYPE_MVP_IPC_CHANNELS.EXECUTION_ERROR,
         "No matching vault item",
       );
+    });
+
+    it("should not throw on a malformed payload and log nothing", () => {
+      const errorHandler = ipcHandlers.get(AUTOTYPE_MVP_IPC_CHANNELS.EXECUTION_ERROR);
+
+      expect(() => errorHandler({}, null)).not.toThrow();
+
+      expect(mockLogService.debug).not.toHaveBeenCalledWith(
+        AUTOTYPE_MVP_IPC_CHANNELS.EXECUTION_ERROR,
+        expect.anything(),
+      );
+      expect(mockLogService.error).not.toHaveBeenCalledWith(
+        AUTOTYPE_MVP_IPC_CHANNELS.EXECUTION_ERROR,
+        expect.anything(),
+      );
+    });
+
+    it("should invalidate a pending request that reports a matching requestId", () => {
+      (autotype_mvp.getForegroundWindowTitle as jest.Mock).mockReturnValue("Notepad");
+      const requestId = pressAutotypeShortcut();
+
+      const errorHandler = ipcHandlers.get(AUTOTYPE_MVP_IPC_CHANNELS.EXECUTION_ERROR);
+      errorHandler({}, { requestId, windowTitle: "Notepad", errorMessage: "No matching item" });
+
+      const executeHandler = ipcHandlers.get(AUTOTYPE_MVP_IPC_CHANNELS.EXECUTE);
+      executeHandler({}, { requestId, username: "user", password: "pass" });
+
+      expect(autotype_mvp.typeInput).not.toHaveBeenCalled();
     });
   });
 

@@ -271,7 +271,7 @@ export declare namespace autostart {
 
 export declare namespace autotype_mvp {
   export function getForegroundWindowTitle(): string
-  export function typeInput(input: Array<number>, keyboardShortcut: Array<string>): void
+  export function typeInput(input: Array<number>, keyboardShortcut: Array<string>): Promise<void>
 }
 
 export declare namespace biometrics {

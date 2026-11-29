@@ -78,7 +78,8 @@ export class MainDesktopAutotypeMvpService {
         stringIsNotUndefinedNullAndEmpty(vaultData.username) &&
         stringIsNotUndefinedNullAndEmpty(vaultData.password)
       ) {
-        this.doAutotype(
+        // The returned promise never rejects: every failure is caught and reported inside.
+        void this.doAutotype(
           vaultData,
           expectedWindowTitle,
           this.autotypeKeyboardShortcut.getArrayFormat(),
@@ -95,11 +96,21 @@ export class MainDesktopAutotypeMvpService {
         ) {
           this.pendingRequest = null;
         }
-        this.logService.debug(
-          AUTOTYPE_MVP_IPC_CHANNELS.EXECUTION_ERROR,
-          "No match for window: " + matchError.windowTitle,
-        );
-        this.logService.error(AUTOTYPE_MVP_IPC_CHANNELS.EXECUTION_ERROR, matchError.errorMessage);
+
+        // IPC payloads are untrusted; log only the fields that are actually present.
+        if (matchError == null) {
+          return;
+        }
+
+        if (stringIsNotUndefinedNullAndEmpty(matchError.windowTitle)) {
+          this.logService.debug(
+            AUTOTYPE_MVP_IPC_CHANNELS.EXECUTION_ERROR,
+            "No match for window: " + matchError.windowTitle,
+          );
+        }
+        if (stringIsNotUndefinedNullAndEmpty(matchError.errorMessage)) {
+          this.logService.error(AUTOTYPE_MVP_IPC_CHANNELS.EXECUTION_ERROR, matchError.errorMessage);
+        }
       },
     );
   }
@@ -206,7 +217,7 @@ export class MainDesktopAutotypeMvpService {
     }
   }
 
-  private doAutotype(
+  private async doAutotype(
     vaultData: AutotypeVaultData,
     expectedWindowTitle: string,
     keyboardShortcut: string[],
@@ -247,7 +258,7 @@ export class MainDesktopAutotypeMvpService {
     }
 
     try {
-      autotype_mvp.typeInput(inputArray, keyboardShortcut);
+      await autotype_mvp.typeInput(inputArray, keyboardShortcut);
     } catch (error) {
       const message = this.formatNativeError(error);
       this.logService.error(message);

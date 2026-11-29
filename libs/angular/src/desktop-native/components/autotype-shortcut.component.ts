@@ -13,7 +13,9 @@ import {
   autotypeGaShortcutFromText,
   isAutotypeGaShortcut,
 } from "@bitwarden/common/desktop-native/models/autotype-ga-policy.data";
+import { DeviceType } from "@bitwarden/common/enums";
 import { I18nService } from "@bitwarden/common/platform/abstractions/i18n.service";
+import { PlatformUtilsService } from "@bitwarden/common/platform/abstractions/platform-utils.service";
 import { Utils } from "@bitwarden/common/platform/misc/utils";
 import {
   AsyncActionsModule,
@@ -106,6 +108,10 @@ export class AutotypeShortcutComponent {
   private readonly dialogRef = inject<DialogRef<string[]>>(DialogRef, { optional: true });
   private readonly formBuilder = inject(FormBuilder);
   private readonly i18nService = inject(I18nService);
+  private readonly platformUtilsService = inject(PlatformUtilsService);
+
+  // Super is stored on every platform but displayed as Cmd on macOS, matching the settings list.
+  private readonly isMac = this.platformUtilsService.getDevice() === DeviceType.MacOsDesktop;
 
   private shortcutArray: string[] = [];
 
@@ -120,7 +126,7 @@ export class AutotypeShortcutComponent {
       untracked(() => {
         this.shortcutArray = keys;
         this.setShortcutForm.controls.shortcut.setValue(
-          keys.length > 0 ? formatAutotypeShortcut(keys) : "",
+          keys.length > 0 ? formatAutotypeShortcut(keys, this.isMac) : "",
         );
       });
     });
@@ -164,7 +170,7 @@ export class AutotypeShortcutComponent {
 
     if (keys != null) {
       this.shortcutArray = keys;
-      this.setShortcutForm.controls.shortcut.setValue(formatAutotypeShortcut(keys));
+      this.setShortcutForm.controls.shortcut.setValue(formatAutotypeShortcut(keys, this.isMac));
       this.setShortcutForm.controls.shortcut.markAsDirty();
       this.setShortcutForm.controls.shortcut.updateValueAndValidity();
       this.shortcutChange.emit(keys);

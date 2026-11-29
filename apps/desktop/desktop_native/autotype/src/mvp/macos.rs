@@ -10,8 +10,8 @@
 //!
 //! The AX/CGEvent flow uses a private `CGEventSource` so hotkey modifiers do not leak into
 //! typed text, waits for the shortcut's modifiers to clear before typing, and posts each
-//! UTF-16 unit (or surrogate pair) as its own key-down/key-up pair with a neutral virtual key
-//! code so targets that inspect key codes do not misinterpret text characters.
+//! UTF-16 unit (or surrogate pair) as its own key-down/key-up pair with a non-navigation
+//! virtual key code so targets that inspect key codes do not misinterpret text characters.
 //!
 //! Before typing, after waiting for modifier release, and after any `Tab` separator, this
 //! implementation validates that the focused application PID, window identity, and window
@@ -20,7 +20,10 @@
 
 use std::{
     ffi::c_void,
-    sync::{Mutex, OnceLock},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Mutex, OnceLock,
+    },
     thread::sleep,
     time::{Duration, Instant},
 };
@@ -33,8 +36,9 @@ use core_foundation::{
 };
 use tracing::{debug, error};
 
-/// Neutral virtual key code used for Unicode text events so targets that inspect virtual key
-/// codes do not trigger navigation keys such as `Tab`.
+/// Virtual key code carried by Unicode text events. Key code 0 (`kVK_ANSI_A`) only satisfies
+/// the CGEvent layout: the character itself arrives through the Unicode string override, so the
+/// code must merely avoid keys that key-code-inspecting targets act on, such as `Tab`.
 const K_VK_NONE: u16 = 0;
 
 /// Key code for `Tab`. See <https://developer.apple.com/documentation/carbon/mac-user-input/keyboard-carets/kVK_Tab>
@@ -508,16 +512,41 @@ fn get_foreground_window_title_impl<A: AxOperations>() -> Result<String> {
 ///
 /// Returns an `anyhow::Error` if the Accessibility permission is missing, if the focused
 /// target changed since [`get_foreground_window_title`] or during typing, if shortcut
-/// modifiers remain held, if the focused element is not a text field, or if the focused
-/// application is this process or cannot be identified. The input itself is never logged.
+/// modifiers remain held, if the focused element is not a text field, if the focused
+/// application is this process or cannot be identified, or if another autotype session is
+/// in progress. The input itself is never logged.
 pub fn type_input(input: &[u16], keyboard_shortcut: &[String]) -> Result<()> {
     type_input_impl::<MacAxOperations, MacEventOperations>(input, keyboard_shortcut)
+}
+
+/// Whether an autotype session is currently running. Sessions run on the libuv threadpool
+/// through the N-API task, so the JS thread no longer blocks and a second shortcut press
+/// could otherwise race a running session and interleave two CGEvent streams.
+static AUTOTYPE_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+
+/// Clears [`AUTOTYPE_IN_PROGRESS`] when the session ends, including on error returns via `?`.
+struct InProgressGuard;
+
+impl Drop for InProgressGuard {
+    fn drop(&mut self) {
+        AUTOTYPE_IN_PROGRESS.store(false, Ordering::Release);
+    }
 }
 
 fn type_input_impl<A: AxOperations, E: EventOperations>(
     input: &[u16],
     keyboard_shortcut: &[String],
 ) -> Result<()> {
+    if AUTOTYPE_IN_PROGRESS
+        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        return Err(anyhow!(
+            "Autotype cancelled: another autotype session is in progress."
+        ));
+    }
+    let _in_progress_guard = InProgressGuard;
+
     let captured_target = take_captured_target()?;
 
     if !A::is_process_trusted() {
@@ -850,6 +879,22 @@ mod tests {
 
         drop(pid_ctx);
         drop(ctx);
+    }
+
+    #[test]
+    #[serial]
+    fn type_input_fails_when_session_already_in_progress() {
+        clear_captured_target();
+
+        // Simulate a running session; the guard must refuse before any mock call, so no mock
+        // contexts are set (an unexpected mock call would panic and fail the test).
+        AUTOTYPE_IN_PROGRESS.store(true, Ordering::Release);
+
+        let error =
+            type_input_impl::<MockAxOperations, MockEventOperations>(&[0x61], &[]).unwrap_err();
+        assert!(error.to_string().contains("another autotype session"));
+
+        AUTOTYPE_IN_PROGRESS.store(false, Ordering::Release);
     }
 
     #[test]

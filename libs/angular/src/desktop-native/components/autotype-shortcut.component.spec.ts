@@ -2,9 +2,17 @@ import { ComponentFixture, TestBed } from "@angular/core/testing";
 import { AbstractControl, ValidationErrors } from "@angular/forms";
 import { mock, MockProxy } from "jest-mock-extended";
 
+import { DeviceType } from "@bitwarden/common/enums";
 import { I18nService } from "@bitwarden/common/platform/abstractions/i18n.service";
+import { PlatformUtilsService } from "@bitwarden/common/platform/abstractions/platform-utils.service";
 
 import { AutotypeShortcutComponent } from "./autotype-shortcut.component";
+
+const mockPlatform = (device: DeviceType) => {
+  const platformUtilsService = mock<PlatformUtilsService>();
+  platformUtilsService.getDevice.mockReturnValue(device);
+  return platformUtilsService;
+};
 
 describe("AutotypeShortcutComponent inline field", () => {
   let field: AutotypeShortcutComponent;
@@ -14,7 +22,10 @@ describe("AutotypeShortcutComponent inline field", () => {
     const i18nService = mock<I18nService>();
     i18nService.t.mockReturnValue("Invalid shortcut");
     fixture = TestBed.configureTestingModule({
-      providers: [{ provide: I18nService, useValue: i18nService }],
+      providers: [
+        { provide: I18nService, useValue: i18nService },
+        { provide: PlatformUtilsService, useValue: mockPlatform(DeviceType.WindowsDesktop) },
+      ],
     }).createComponent(AutotypeShortcutComponent);
     fixture.componentRef.setInput("inline", true);
     field = fixture.componentInstance;
@@ -78,6 +89,40 @@ describe("AutotypeShortcutComponent inline field", () => {
   });
 });
 
+describe("AutotypeShortcutComponent on macOS", () => {
+  let field: AutotypeShortcutComponent;
+  let fixture: ComponentFixture<AutotypeShortcutComponent>;
+
+  beforeEach(() => {
+    const i18nService = mock<I18nService>();
+    i18nService.t.mockReturnValue("Invalid shortcut");
+    fixture = TestBed.configureTestingModule({
+      providers: [
+        { provide: I18nService, useValue: i18nService },
+        { provide: PlatformUtilsService, useValue: mockPlatform(DeviceType.MacOsDesktop) },
+      ],
+    }).createComponent(AutotypeShortcutComponent);
+    fixture.componentRef.setInput("inline", true);
+    field = fixture.componentInstance;
+  });
+
+  const keydown = (init: KeyboardEventInit) => new KeyboardEvent("keydown", init);
+
+  it("displays Super as Cmd in both the stored value and captured keys", () => {
+    const emitted: (string[] | null)[] = [];
+    field.shortcutChange.subscribe((keys) => emitted.push(keys));
+    fixture.componentRef.setInput("shortcut", ["Control", "Super", "K"]);
+    fixture.detectChanges();
+
+    expect(field.setShortcutForm.controls.shortcut.value).toBe("Ctrl + Cmd + K");
+
+    field.onShortcutKeydown(keydown({ key: "k", metaKey: true }));
+    expect(field.setShortcutForm.controls.shortcut.value).toBe("Cmd + K");
+    expect(field.setShortcutForm.controls.shortcut.invalid).toBe(false);
+    expect(emitted).toEqual([["Super", "K"]]);
+  });
+});
+
 describe("AutotypeShortcutComponent", () => {
   let component: AutotypeShortcutComponent;
   let validator: (control: AbstractControl) => ValidationErrors | null;
@@ -87,7 +132,10 @@ describe("AutotypeShortcutComponent", () => {
     i18nService = mock<I18nService>();
     i18nService.t.mockReturnValue("Invalid shortcut");
     TestBed.configureTestingModule({
-      providers: [{ provide: I18nService, useValue: i18nService }],
+      providers: [
+        { provide: I18nService, useValue: i18nService },
+        { provide: PlatformUtilsService, useValue: mockPlatform(DeviceType.WindowsDesktop) },
+      ],
     });
     component = TestBed.runInInjectionContext(() => new AutotypeShortcutComponent());
     validator = component["shortcutCombinationValidator"]();
@@ -189,7 +237,14 @@ describe("AutotypeShortcutComponent", () => {
       });
 
       it("should accept the displayed format", () => {
-        const validShortcuts = ["Ctrl + Alt + L", "Win + K", "Ctrl+A", "Alt + Win + B"];
+        const validShortcuts = [
+          "Ctrl + Alt + L",
+          "Win + K",
+          "Ctrl+A",
+          "Alt + Win + B",
+          "Cmd + K",
+          "Ctrl + Cmd + B",
+        ];
 
         validShortcuts.forEach((shortcut) => {
           const control = createControl(shortcut);
@@ -199,7 +254,7 @@ describe("AutotypeShortcutComponent", () => {
       });
 
       it("should reject shortcuts with invalid modifier names", () => {
-        const invalidShortcuts = ["Command+A", "Meta+A", "Cmd+A", "Invalid+A"];
+        const invalidShortcuts = ["Command+A", "Meta+A", "Invalid+A"];
 
         invalidShortcuts.forEach((shortcut) => {
           const control = createControl(shortcut);
