@@ -236,7 +236,20 @@ describe("MainDesktopAutotypeMvpService", () => {
   });
 
   describe("EXECUTE handler", () => {
+    // Simulates the keyboard shortcut being pressed: registers the shortcut and runs its
+    // callback, capturing the foreground window title the way a real activation would.
+    const pressAutotypeShortcut = () => {
+      const toggleHandler = ipcHandlers.get(AUTOTYPE_MVP_IPC_CHANNELS.TOGGLE);
+      toggleHandler({}, true);
+
+      const registeredCallback = (globalShortcut.register as jest.Mock).mock.calls[0][1];
+      registeredCallback();
+    };
+
     it("should execute autotype with valid vault data", async () => {
+      (autotype_mvp.getForegroundWindowTitle as jest.Mock).mockReturnValue("Notepad");
+      pressAutotypeShortcut();
+
       const vaultData: AutotypeVaultData = {
         username: "testuser",
         password: "testpass",
@@ -254,6 +267,27 @@ describe("MainDesktopAutotypeMvpService", () => {
         "Alt",
         "B",
       ]);
+    });
+
+    it("should not execute autotype when the focused window changed since the shortcut was pressed", () => {
+      (autotype_mvp.getForegroundWindowTitle as jest.Mock).mockReturnValue("Notepad");
+      pressAutotypeShortcut();
+
+      // The user switched applications between the shortcut and the response.
+      (autotype_mvp.getForegroundWindowTitle as jest.Mock).mockReturnValue("Slack");
+
+      const vaultData: AutotypeVaultData = {
+        username: "testuser",
+        password: "testpass",
+      };
+
+      const executeHandler = ipcHandlers.get(AUTOTYPE_MVP_IPC_CHANNELS.EXECUTE);
+      executeHandler({}, vaultData);
+
+      expect(autotype_mvp.typeInput).not.toHaveBeenCalled();
+      expect(mockLogService.error).toHaveBeenCalledWith(
+        "Autotype cancelled: the focused window changed since the keyboard shortcut was pressed.",
+      );
     });
 
     it("should not execute autotype with empty username", () => {
@@ -281,6 +315,9 @@ describe("MainDesktopAutotypeMvpService", () => {
     });
 
     it("should format input with tab separator", () => {
+      (autotype_mvp.getForegroundWindowTitle as jest.Mock).mockReturnValue("Notepad");
+      pressAutotypeShortcut();
+
       const mockNewShortcut = {
         set: jest.fn().mockReturnValue(true),
         getElectronFormat: jest.fn().mockReturnValue("Control+Alt+B"),

@@ -16,6 +16,11 @@ import { AutotypeKeyboardShortcut } from "../models/main-autotype-keyboard-short
 export class MainDesktopAutotypeMvpService {
   private autotypeKeyboardShortcut: AutotypeKeyboardShortcut;
 
+  // The title of the foreground window captured when the autotype keyboard shortcut was
+  // pressed, compared again before typing to verify the target application has not
+  // changed since the user requested the autotype (PM-38968).
+  private lastHotkeyWindowTitle: string | null = null;
+
   constructor(
     private logService: LogService,
     private windowMain: WindowMain,
@@ -104,6 +109,7 @@ export class MainDesktopAutotypeMvpService {
       () => {
         if (this.windowMain.win != null && !this.windowMain.win.isDestroyed()) {
           const windowTitle = autotype_mvp.getForegroundWindowTitle();
+          this.lastHotkeyWindowTitle = windowTitle;
 
           this.windowMain.win.webContents.send(AUTOTYPE_MVP_IPC_CHANNELS.LISTEN, {
             windowTitle,
@@ -145,6 +151,16 @@ export class MainDesktopAutotypeMvpService {
   }
 
   private doAutotype(vaultData: AutotypeVaultData, keyboardShortcut: string[]) {
+    // Verify the focused window has not changed since the keyboard shortcut was pressed,
+    // mirroring the target-confirmation requirement tracked for Autotype GA (PM-38968).
+    const currentWindowTitle = autotype_mvp.getForegroundWindowTitle();
+    if (currentWindowTitle !== this.lastHotkeyWindowTitle) {
+      this.logService.error(
+        "Autotype cancelled: the focused window changed since the keyboard shortcut was pressed.",
+      );
+      return;
+    }
+
     const TAB = "\t";
     const inputPattern = vaultData.username + TAB + vaultData.password;
     const inputArray = new Array<number>(inputPattern.length);
