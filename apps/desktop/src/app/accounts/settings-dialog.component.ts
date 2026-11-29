@@ -281,16 +281,25 @@ export class SettingsDialogComponent implements OnInit {
   async ngOnInit() {
     void this.loadPasskeyProviderSetting();
 
-    // Autotype is for Windows and macOS. Unlike upstream, this fork always shows the MVP
-    // autotype setting on those platforms instead of gating it on the server feature flag;
-    // the GA control remains flag-driven.
-    if (this.isWindows || this.isMac) {
+    // Autotype MVP is supported on Windows and non-MAS macOS (Mac App Store builds run in
+    // the App Sandbox where Accessibility-based autotype is unavailable). Unlike upstream,
+    // this fork shows and enables the MVP setting without gating on the server feature flag
+    // or Premium. The GA control stays Windows-only and flag-driven because the GA service
+    // returns early on macOS; when GA is active on Windows, hide the MVP control so both do
+    // not appear at once.
+    const isAutotypeMvpSupported =
+      this.isWindows || (this.isMac && !this.platformUtilsService.isMacAppStore());
+    if (isAutotypeMvpSupported) {
       this.showEnableAutotype.set(true);
+    }
 
+    if (this.isWindows) {
       autotypeFeatureFlagState$(this.configService)
         .pipe(takeUntilDestroyed(this.destroyRef))
         .subscribe((state) => {
-          this.showEnableAutotypeGa.set(state === AutotypeFeatureFlagState.Ga);
+          const showGa = state === AutotypeFeatureFlagState.Ga;
+          this.showEnableAutotypeGa.set(showGa);
+          this.showEnableAutotype.set(!showGa);
         });
     }
 
@@ -343,13 +352,16 @@ export class SettingsDialogComponent implements OnInit {
     };
     this.form.setValue(initialValues, { emitEvent: false });
 
+    if (isAutotypeMvpSupported) {
+      this.form.controls.enableAutotype.enable({ emitEvent: false }); // MVP, delete with PM-41067
+    }
+
     if (this.isWindows) {
       this.billingAccountProfileStateService
         .hasPremiumFromAnySource$(this.currentUserId())
         .pipe(takeUntilDestroyed(this.destroyRef))
         .subscribe((hasPremium) => {
           if (hasPremium) {
-            this.form.controls.enableAutotype.enable(); // MVP, delete with PM-41067
             this.form.controls.enableAutotypeGa.enable();
           }
         });
@@ -849,7 +861,7 @@ export class SettingsDialogComponent implements OnInit {
   }
 
   private getFormattedAutotypeShortcutText(shortcut: string[]) {
-    return shortcut ? formatAutotypeShortcut(shortcut) : null;
+    return shortcut ? formatAutotypeShortcut(shortcut, this.isMac) : null;
   }
 
   static open(dialogService: DialogService) {

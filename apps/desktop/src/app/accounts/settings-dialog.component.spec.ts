@@ -145,6 +145,7 @@ describe("SettingsDialogComponent", () => {
 
     i18nService.supportedTranslationLocales = [];
     i18nService.t.mockImplementation((key: string) => key);
+    platformUtilsService.isMacAppStore.mockReturnValue(false);
 
     await TestBed.configureTestingModule({
       imports: [],
@@ -1259,33 +1260,63 @@ describe("SettingsDialogComponent", () => {
   });
 
   describe("desktop autotype", () => {
-    it("autotype should be hidden on mac os", async () => {
-      // Set OS
+    it("shows and enables the MVP autotype control on non-MAS macOS and keeps GA hidden", async () => {
       platformUtilsService.getDevice.mockReturnValue(DeviceType.MacOsDesktop);
+      platformUtilsService.isMacAppStore.mockReturnValue(false);
+      billingAccountProfileStateService.hasPremiumFromAnySource$.mockReturnValue(of(false));
+      desktopAutotypeMvpService.autotypeKeyboardShortcut$ = of(["Super", "Shift", "B"]);
+      configService.getFeatureFlag$.mockImplementation((flag) =>
+        of(flag === FeatureFlag.WindowsDesktopAutotypeGA),
+      );
 
-      // Recreate component to apply the correct device
       fixture = TestBed.createComponent(SettingsDialogComponent);
       component = fixture.componentInstance;
 
       await component.ngOnInit();
       fixture.detectChanges();
 
-      // `enableAutotype` input shouldn't be found
       const enableAutotypeInput = fixture.debugElement.query(
         By.css("input[formControlName='enableAutotype']"),
       );
-      expect(enableAutotypeInput).toBeNull();
+      expect(enableAutotypeInput).not.toBeNull();
+      expect((component as any).showEnableAutotype()).toBe(true);
+      expect((component as any).form.controls.enableAutotype.enabled).toBe(true);
+      expect((component as any).form.controls.autotypeShortcut.value).toBe("Cmd + Shift + B");
 
-      // `showEnableAutotype` signal should be false
-      expect((component as any).showEnableAutotype()).toBe(false);
-
-      // `enableAutotypeGa` input shouldn't be found
+      // GA autotype stays Windows-only because DesktopAutotypeService returns early on macOS.
       const enableAutotypeGaInput = fixture.debugElement.query(
         By.css("input[formControlName='enableAutotypeGa']"),
       );
       expect(enableAutotypeGaInput).toBeNull();
+      expect((component as any).showEnableAutotypeGa()).toBe(false);
+    });
 
-      // `showEnableAutotypeGa` signal should be false
+    it("hides autotype controls on Mac App Store builds", async () => {
+      platformUtilsService.getDevice.mockReturnValue(DeviceType.MacOsDesktop);
+      platformUtilsService.isMacAppStore.mockReturnValue(true);
+
+      fixture = TestBed.createComponent(SettingsDialogComponent);
+      component = fixture.componentInstance;
+
+      await component.ngOnInit();
+      fixture.detectChanges();
+
+      expect((component as any).showEnableAutotype()).toBe(false);
+      expect((component as any).form.controls.enableAutotype.disabled).toBe(true);
+      expect((component as any).showEnableAutotypeGa()).toBe(false);
+    });
+
+    it("hides autotype controls on linux", async () => {
+      platformUtilsService.getDevice.mockReturnValue(DeviceType.LinuxDesktop);
+
+      fixture = TestBed.createComponent(SettingsDialogComponent);
+      component = fixture.componentInstance;
+
+      await component.ngOnInit();
+      fixture.detectChanges();
+
+      expect((component as any).showEnableAutotype()).toBe(false);
+      expect((component as any).form.controls.enableAutotype.disabled).toBe(true);
       expect((component as any).showEnableAutotypeGa()).toBe(false);
     });
 
@@ -1315,35 +1346,40 @@ describe("SettingsDialogComponent", () => {
         component = fixture.componentInstance;
       });
 
-      it("shows the enable autotype control when the MVP flag is enabled", async () => {
+      it("shows and enables the enable autotype control when the MVP flag is enabled", async () => {
+        billingAccountProfileStateService.hasPremiumFromAnySource$.mockReturnValue(of(false));
         mockAutotypeFlags(true, false);
         await component.ngOnInit();
         fixture.detectChanges();
 
         expect((component as any).showEnableAutotype()).toBe(true);
+        expect((component as any).form.controls.enableAutotype.enabled).toBe(true);
         expect(
           fixture.debugElement.query(By.css("input[formControlName='enableAutotype']")),
         ).not.toBeNull();
       });
 
-      it("shows the enable autotype control when the feature flag is disabled", async () => {
+      it("shows and enables the enable autotype control without Premium when flags are disabled", async () => {
         // The top-level `beforeEach` already mocks every feature flag as false. This fork
-        // shows the MVP autotype setting regardless of the server feature flag state.
+        // shows and enables the MVP autotype setting regardless of flags or Premium.
+        billingAccountProfileStateService.hasPremiumFromAnySource$.mockReturnValue(of(false));
         await component.ngOnInit();
         fixture.detectChanges();
 
         expect((component as any).showEnableAutotype()).toBe(true);
+        expect((component as any).form.controls.enableAutotype.enabled).toBe(true);
         expect(
           fixture.debugElement.query(By.css("input[formControlName='enableAutotype']")),
         ).not.toBeNull();
       });
 
-      it("shows the enable autotype control when only the GA flag is enabled", async () => {
+      it("hides the MVP control when only the GA flag is enabled so both do not appear at once", async () => {
         mockAutotypeFlags(false, true);
         await component.ngOnInit();
         fixture.detectChanges();
 
-        expect((component as any).showEnableAutotype()).toBe(true);
+        expect((component as any).showEnableAutotype()).toBe(false);
+        expect((component as any).showEnableAutotypeGa()).toBe(true);
       });
 
       it("shows the enable autotype control when both the MVP and GA flags are enabled", async () => {
@@ -1352,6 +1388,7 @@ describe("SettingsDialogComponent", () => {
         fixture.detectChanges();
 
         expect((component as any).showEnableAutotype()).toBe(true);
+        expect((component as any).showEnableAutotypeGa()).toBe(false);
       });
 
       it("shows the enable autotype GA control when the GA flag is enabled", async () => {

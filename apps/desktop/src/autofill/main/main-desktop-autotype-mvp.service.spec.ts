@@ -3,7 +3,7 @@
 // MVP, delete with PM-41067
 
 import { TestBed } from "@angular/core/testing";
-import { ipcMain, globalShortcut } from "electron";
+import { globalShortcut, ipcMain, systemPreferences } from "electron";
 
 import { autotype_mvp } from "@bitwarden/desktop-napi";
 import { LogService } from "@bitwarden/logging";
@@ -11,7 +11,7 @@ import { LogService } from "@bitwarden/logging";
 import { WindowMain } from "../../main/window.main";
 import { AutotypeConfig } from "../models/autotype-config";
 import { AutotypeMatchError } from "../models/autotype-errors";
-import { AutotypeVaultData } from "../models/autotype-vault-data";
+import { AutotypeExecuteRequest } from "../models/autotype-vault-data";
 import { AUTOTYPE_MVP_IPC_CHANNELS } from "../models/ipc-channels";
 import { AutotypeKeyboardShortcut } from "../models/main-autotype-keyboard-shortcut";
 
@@ -27,6 +27,9 @@ jest.mock("electron", () => ({
     register: jest.fn(),
     unregister: jest.fn(),
     isRegistered: jest.fn(),
+  },
+  systemPreferences: {
+    isTrustedAccessibilityClient: jest.fn().mockReturnValue(true),
   },
   protocol: {
     registerSchemesAsPrivileged: jest.fn(),
@@ -55,8 +58,18 @@ describe("MainDesktopAutotypeMvpService", () => {
   let mockLogService: jest.Mocked<LogService>;
   let mockWindowMain: jest.Mocked<WindowMain>;
   let ipcHandlers: Map<string, Function>;
+  const originalPlatform = process.platform;
+
+  const setPlatform = (platform: NodeJS.Platform) => {
+    Object.defineProperty(process, "platform", {
+      value: platform,
+      configurable: true,
+    });
+  };
 
   beforeEach(() => {
+    setPlatform("win32");
+
     // Track IPC handlers
     ipcHandlers = new Map();
     (ipcMain.on as jest.Mock).mockImplementation((channel: string, handler: Function) => {
@@ -85,6 +98,7 @@ describe("MainDesktopAutotypeMvpService", () => {
     jest.clearAllMocks();
     (globalShortcut.isRegistered as jest.Mock).mockReturnValue(false);
     (globalShortcut.register as jest.Mock).mockReturnValue(true);
+    (systemPreferences.isTrustedAccessibilityClient as jest.Mock).mockReturnValue(true);
 
     TestBed.configureTestingModule({
       providers: [
@@ -100,6 +114,7 @@ describe("MainDesktopAutotypeMvpService", () => {
   afterEach(() => {
     ipcHandlers.clear(); // Clear handler map
     service.dispose();
+    setPlatform(originalPlatform);
   });
 
   describe("constructor", () => {
@@ -236,21 +251,29 @@ describe("MainDesktopAutotypeMvpService", () => {
   });
 
   describe("EXECUTE handler", () => {
-    // Simulates the keyboard shortcut being pressed: registers the shortcut and runs its
-    // callback, capturing the foreground window title the way a real activation would.
-    const pressAutotypeShortcut = () => {
-      const toggleHandler = ipcHandlers.get(AUTOTYPE_MVP_IPC_CHANNELS.TOGGLE);
-      toggleHandler({}, true);
+    // Simulates the keyboard shortcut being pressed: registers the shortcut (if not already
+    // registered) and runs its callback, returning the issued single-use requestId.
+    const pressAutotypeShortcut = (): string => {
+      if ((globalShortcut.register as jest.Mock).mock.calls.length === 0) {
+        const toggleHandler = ipcHandlers.get(AUTOTYPE_MVP_IPC_CHANNELS.TOGGLE);
+        toggleHandler({}, true);
+      }
 
       const registeredCallback = (globalShortcut.register as jest.Mock).mock.calls[0][1];
       registeredCallback();
+
+      const listenCalls = (mockWindowMain.win.webContents.send as jest.Mock).mock.calls.filter(
+        ([channel]) => channel === AUTOTYPE_MVP_IPC_CHANNELS.LISTEN,
+      );
+      return listenCalls[listenCalls.length - 1]?.[1]?.requestId;
     };
 
-    it("should execute autotype with valid vault data", async () => {
+    it("should execute autotype with valid vault data and matching requestId", async () => {
       (autotype_mvp.getForegroundWindowTitle as jest.Mock).mockReturnValue("Notepad");
-      pressAutotypeShortcut();
+      const requestId = pressAutotypeShortcut();
 
-      const vaultData: AutotypeVaultData = {
+      const vaultData: AutotypeExecuteRequest = {
+        requestId,
         username: "testuser",
         password: "testpass",
       };
@@ -269,14 +292,64 @@ describe("MainDesktopAutotypeMvpService", () => {
       ]);
     });
 
+    it("should consume the pending request so a second EXECUTE with the same requestId is rejected", () => {
+      (autotype_mvp.getForegroundWindowTitle as jest.Mock).mockReturnValue("Notepad");
+      const requestId = pressAutotypeShortcut();
+
+      const vaultData: AutotypeExecuteRequest = {
+        requestId,
+        username: "testuser",
+        password: "testpass",
+      };
+
+      const executeHandler = ipcHandlers.get(AUTOTYPE_MVP_IPC_CHANNELS.EXECUTE);
+      executeHandler({}, vaultData);
+      executeHandler({}, vaultData);
+
+      expect(autotype_mvp.typeInput).toHaveBeenCalledTimes(1);
+      expect(mockLogService.error).toHaveBeenCalledWith(
+        "Autotype cancelled: no matching pending autotype request for this reply.",
+      );
+    });
+
+    it("should reject a stale EXECUTE reply after a newer shortcut press", () => {
+      (autotype_mvp.getForegroundWindowTitle as jest.Mock).mockReturnValue("Notepad");
+      const firstRequestId = pressAutotypeShortcut();
+      pressAutotypeShortcut();
+
+      const executeHandler = ipcHandlers.get(AUTOTYPE_MVP_IPC_CHANNELS.EXECUTE);
+      executeHandler({}, { requestId: firstRequestId, username: "testuser", password: "testpass" });
+
+      expect(autotype_mvp.typeInput).not.toHaveBeenCalled();
+      expect(mockLogService.error).toHaveBeenCalledWith(
+        "Autotype cancelled: no matching pending autotype request for this reply.",
+      );
+    });
+
+    it("should invalidate a pending request when autotype is disabled", () => {
+      (autotype_mvp.getForegroundWindowTitle as jest.Mock).mockReturnValue("Notepad");
+      const requestId = pressAutotypeShortcut();
+
+      service.disableAutotype();
+
+      const executeHandler = ipcHandlers.get(AUTOTYPE_MVP_IPC_CHANNELS.EXECUTE);
+      executeHandler({}, { requestId, username: "testuser", password: "testpass" });
+
+      expect(autotype_mvp.typeInput).not.toHaveBeenCalled();
+      expect(mockLogService.error).toHaveBeenCalledWith(
+        "Autotype cancelled: no matching pending autotype request for this reply.",
+      );
+    });
+
     it("should not execute autotype when the focused window changed since the shortcut was pressed", () => {
       (autotype_mvp.getForegroundWindowTitle as jest.Mock).mockReturnValue("Notepad");
-      pressAutotypeShortcut();
+      const requestId = pressAutotypeShortcut();
 
       // The user switched applications between the shortcut and the response.
       (autotype_mvp.getForegroundWindowTitle as jest.Mock).mockReturnValue("Slack");
 
-      const vaultData: AutotypeVaultData = {
+      const vaultData: AutotypeExecuteRequest = {
+        requestId,
         username: "testuser",
         password: "testpass",
       };
@@ -288,10 +361,55 @@ describe("MainDesktopAutotypeMvpService", () => {
       expect(mockLogService.error).toHaveBeenCalledWith(
         "Autotype cancelled: the focused window changed since the keyboard shortcut was pressed.",
       );
+      expect(mockWindowMain.win.webContents.send).toHaveBeenCalledWith("messagingService", {
+        command: "showToast",
+        type: "error",
+        title: "Autotype",
+        text: "Autotype cancelled: the focused window changed since the keyboard shortcut was pressed.",
+      });
+    });
+
+    it("should delegate target revalidation to native typeInput on macOS without overwriting the captured target", () => {
+      setPlatform("darwin");
+      (autotype_mvp.getForegroundWindowTitle as jest.Mock).mockReturnValue("Safari - Login");
+      const requestId = pressAutotypeShortcut();
+
+      const executeHandler = ipcHandlers.get(AUTOTYPE_MVP_IPC_CHANNELS.EXECUTE);
+      executeHandler({}, { requestId, username: "user", password: "pass" });
+
+      expect(autotype_mvp.getForegroundWindowTitle).toHaveBeenCalledTimes(1);
+      expect(autotype_mvp.typeInput).toHaveBeenCalledTimes(1);
+    });
+
+    it("should catch and report native typeInput errors instead of throwing", () => {
+      (autotype_mvp.getForegroundWindowTitle as jest.Mock).mockReturnValue("Notepad");
+      (autotype_mvp.typeInput as jest.Mock).mockImplementation(() => {
+        throw new Error("Autotype cancelled: the focused element is not a text field.");
+      });
+      const requestId = pressAutotypeShortcut();
+
+      const executeHandler = ipcHandlers.get(AUTOTYPE_MVP_IPC_CHANNELS.EXECUTE);
+      expect(() =>
+        executeHandler({}, { requestId, username: "user", password: "pass" }),
+      ).not.toThrow();
+
+      expect(mockLogService.error).toHaveBeenCalledWith(
+        "Autotype cancelled: the focused element is not a text field.",
+      );
+      expect(mockWindowMain.win.webContents.send).toHaveBeenCalledWith("messagingService", {
+        command: "showToast",
+        type: "error",
+        title: "Autotype",
+        text: "Autotype cancelled: the focused element is not a text field.",
+      });
     });
 
     it("should not execute autotype with empty username", () => {
-      const vaultData: AutotypeVaultData = {
+      (autotype_mvp.getForegroundWindowTitle as jest.Mock).mockReturnValue("Notepad");
+      const requestId = pressAutotypeShortcut();
+
+      const vaultData: AutotypeExecuteRequest = {
+        requestId,
         username: "",
         password: "testpass",
       };
@@ -303,7 +421,11 @@ describe("MainDesktopAutotypeMvpService", () => {
     });
 
     it("should not execute autotype with empty password", () => {
-      const vaultData: AutotypeVaultData = {
+      (autotype_mvp.getForegroundWindowTitle as jest.Mock).mockReturnValue("Notepad");
+      const requestId = pressAutotypeShortcut();
+
+      const vaultData: AutotypeExecuteRequest = {
+        requestId,
         username: "testuser",
         password: "",
       };
@@ -316,7 +438,7 @@ describe("MainDesktopAutotypeMvpService", () => {
 
     it("should format input with tab separator", () => {
       (autotype_mvp.getForegroundWindowTitle as jest.Mock).mockReturnValue("Notepad");
-      pressAutotypeShortcut();
+      const requestId = pressAutotypeShortcut();
 
       const mockNewShortcut = {
         set: jest.fn().mockReturnValue(true),
@@ -326,7 +448,8 @@ describe("MainDesktopAutotypeMvpService", () => {
 
       (AutotypeKeyboardShortcut as jest.Mock).mockReturnValue(mockNewShortcut);
 
-      const vaultData: AutotypeVaultData = {
+      const vaultData: AutotypeExecuteRequest = {
+        requestId,
         username: "user",
         password: "pass",
       };
@@ -436,7 +559,7 @@ describe("MainDesktopAutotypeMvpService", () => {
       expect(mockLogService.error).toHaveBeenCalledWith("Failed to enable Autotype.");
     });
 
-    it("should send window title to renderer on shortcut activation", () => {
+    it("should send window title and requestId to renderer on shortcut activation", () => {
       (autotype_mvp.getForegroundWindowTitle as jest.Mock).mockReturnValue("Notepad");
 
       const toggleHandler = ipcHandlers.get(AUTOTYPE_MVP_IPC_CHANNELS.TOGGLE);
@@ -449,8 +572,55 @@ describe("MainDesktopAutotypeMvpService", () => {
       expect(autotype_mvp.getForegroundWindowTitle).toHaveBeenCalled();
       expect(mockWindowMain.win.webContents.send).toHaveBeenCalledWith(
         AUTOTYPE_MVP_IPC_CHANNELS.LISTEN,
-        { windowTitle: "Notepad" },
+        { requestId: expect.any(String), windowTitle: "Notepad" },
       );
+    });
+
+    it("should reject empty window titles on shortcut activation", () => {
+      (autotype_mvp.getForegroundWindowTitle as jest.Mock).mockReturnValue("");
+
+      const toggleHandler = ipcHandlers.get(AUTOTYPE_MVP_IPC_CHANNELS.TOGGLE);
+      toggleHandler({}, true);
+
+      const registeredCallback = (globalShortcut.register as jest.Mock).mock.calls[0][1];
+      registeredCallback();
+
+      expect(mockWindowMain.win.webContents.send).not.toHaveBeenCalledWith(
+        AUTOTYPE_MVP_IPC_CHANNELS.LISTEN,
+        expect.anything(),
+      );
+      expect(mockWindowMain.win.webContents.send).toHaveBeenCalledWith("messagingService", {
+        command: "showToast",
+        type: "error",
+        title: "Autotype",
+        text: "Autotype cancelled: could not read the focused window title.",
+      });
+    });
+
+    it("should catch native errors on shortcut activation and prompt Accessibility on macOS", () => {
+      setPlatform("darwin");
+      (systemPreferences.isTrustedAccessibilityClient as jest.Mock).mockReturnValue(false);
+      (autotype_mvp.getForegroundWindowTitle as jest.Mock).mockImplementation(() => {
+        throw new Error("The macOS Accessibility permission is required for Autotype.");
+      });
+
+      const toggleHandler = ipcHandlers.get(AUTOTYPE_MVP_IPC_CHANNELS.TOGGLE);
+      toggleHandler({}, true);
+
+      expect(systemPreferences.isTrustedAccessibilityClient).toHaveBeenCalledWith(true);
+
+      const registeredCallback = (globalShortcut.register as jest.Mock).mock.calls[0][1];
+      expect(() => registeredCallback()).not.toThrow();
+
+      expect(mockLogService.error).toHaveBeenCalledWith(
+        "The macOS Accessibility permission is required for Autotype.",
+      );
+      expect(mockWindowMain.win.webContents.send).toHaveBeenCalledWith("messagingService", {
+        command: "showToast",
+        type: "error",
+        title: "Autotype",
+        text: "The macOS Accessibility permission is required for Autotype.",
+      });
     });
 
     it("should not throw on shortcut activation if the window does not exist", () => {

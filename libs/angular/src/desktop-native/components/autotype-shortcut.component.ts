@@ -32,9 +32,15 @@ const DISPLAY_KEY_NAMES: Record<string, string> = {
   Super: "Win",
 };
 
+const MAC_DISPLAY_KEY_NAMES: Record<string, string> = {
+  Control: "Ctrl",
+  Super: "Cmd",
+};
+
 /** Formats stored keys for display, e.g. ["Control", "Alt", "L"] as "Ctrl + Alt + L". */
-export function formatAutotypeShortcut(keys: readonly string[]): string {
-  return keys.map((key) => DISPLAY_KEY_NAMES[key] ?? key).join(" + ");
+export function formatAutotypeShortcut(keys: readonly string[], isMac = false): string {
+  const names = isMac ? MAC_DISPLAY_KEY_NAMES : DISPLAY_KEY_NAMES;
+  return keys.map((key) => names[key] ?? key).join(" + ");
 }
 
 function shortcutLetter(event: KeyboardEvent): string | null {

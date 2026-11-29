@@ -6,10 +6,7 @@ import { BehaviorSubject } from "rxjs";
 import { AccountService } from "@bitwarden/common/auth/abstractions/account.service";
 import { AuthService } from "@bitwarden/common/auth/abstractions/auth.service";
 import { AuthenticationStatus } from "@bitwarden/common/auth/enums/authentication-status";
-import { BillingAccountProfileStateService } from "@bitwarden/common/billing/abstractions";
 import { DeviceType } from "@bitwarden/common/enums";
-import { FeatureFlag } from "@bitwarden/common/enums/feature-flag.enum";
-import { ConfigService } from "@bitwarden/common/platform/abstractions/config/config.service";
 import { PlatformUtilsService } from "@bitwarden/common/platform/abstractions/platform-utils.service";
 import { GlobalStateProvider } from "@bitwarden/common/platform/state";
 import { CipherService } from "@bitwarden/common/vault/abstractions/cipher.service";
@@ -26,10 +23,8 @@ describe("DesktopAutotypeMvpService", () => {
   let mockAccountService: jest.Mocked<AccountService>;
   let mockAuthService: jest.Mocked<AuthService>;
   let mockCipherService: jest.Mocked<CipherService>;
-  let mockConfigService: jest.Mocked<ConfigService>;
   let mockGlobalStateProvider: jest.Mocked<GlobalStateProvider>;
   let mockPlatformUtilsService: jest.Mocked<PlatformUtilsService>;
-  let mockBillingAccountProfileStateService: jest.Mocked<BillingAccountProfileStateService>;
   let mockDesktopAutotypePolicy: jest.Mocked<DesktopAutotypeDefaultSettingPolicy>;
   let mockLogService: jest.Mocked<LogService>;
 
@@ -42,9 +37,6 @@ describe("DesktopAutotypeMvpService", () => {
   let autotypeKeyboardShortcutSubject: BehaviorSubject<string[]>;
   let activeAccountSubject: BehaviorSubject<any>;
   let activeAccountStatusSubject: BehaviorSubject<AuthenticationStatus>;
-  let hasPremiumSubject: BehaviorSubject<boolean>;
-  let mvpFeatureFlagSubject: BehaviorSubject<boolean>;
-  let gaFeatureFlagSubject: BehaviorSubject<boolean>;
   let autotypeDefaultPolicySubject: BehaviorSubject<boolean>;
   let cipherViewsSubject: BehaviorSubject<any[]>;
 
@@ -56,9 +48,6 @@ describe("DesktopAutotypeMvpService", () => {
     activeAccountStatusSubject = new BehaviorSubject<AuthenticationStatus>(
       AuthenticationStatus.Unlocked,
     );
-    hasPremiumSubject = new BehaviorSubject<boolean>(true);
-    mvpFeatureFlagSubject = new BehaviorSubject<boolean>(true);
-    gaFeatureFlagSubject = new BehaviorSubject<boolean>(false);
     autotypeDefaultPolicySubject = new BehaviorSubject<boolean>(false);
     cipherViewsSubject = new BehaviorSubject<any[]>([]);
 
@@ -114,27 +103,10 @@ describe("DesktopAutotypeMvpService", () => {
       cipherViews$: jest.fn().mockReturnValue(cipherViewsSubject.asObservable()),
     } as any;
 
-    // Mock ConfigService
-    mockConfigService = {
-      getFeatureFlag$: jest.fn().mockImplementation((flag: FeatureFlag) => {
-        if (flag === FeatureFlag.WindowsDesktopAutotypeGA) {
-          return gaFeatureFlagSubject.asObservable();
-        }
-        if (flag === FeatureFlag.WindowsDesktopAutotype) {
-          return mvpFeatureFlagSubject.asObservable();
-        }
-        throw new Error(`Unexpected feature flag requested in test: ${flag}`);
-      }),
-    } as any;
-
     // Mock PlatformUtilsService
     mockPlatformUtilsService = {
       getDevice: jest.fn().mockReturnValue(DeviceType.WindowsDesktop),
-    } as any;
-
-    // Mock BillingAccountProfileStateService
-    mockBillingAccountProfileStateService = {
-      hasPremiumFromAnySource$: jest.fn().mockReturnValue(hasPremiumSubject.asObservable()),
+      isMacAppStore: jest.fn().mockReturnValue(false),
     } as any;
 
     // Mock DesktopAutotypeDefaultSettingPolicy
@@ -166,13 +138,8 @@ describe("DesktopAutotypeMvpService", () => {
         { provide: AccountService, useValue: mockAccountService },
         { provide: AuthService, useValue: mockAuthService },
         { provide: CipherService, useValue: mockCipherService },
-        { provide: ConfigService, useValue: mockConfigService },
         { provide: GlobalStateProvider, useValue: mockGlobalStateProvider },
         { provide: PlatformUtilsService, useValue: mockPlatformUtilsService },
-        {
-          provide: BillingAccountProfileStateService,
-          useValue: mockBillingAccountProfileStateService,
-        },
         { provide: DesktopAutotypeDefaultSettingPolicy, useValue: mockDesktopAutotypePolicy },
         { provide: LogService, useValue: mockLogService },
       ],
@@ -204,8 +171,26 @@ describe("DesktopAutotypeMvpService", () => {
       expect(global.ipc.autofill.autotypeMvp.listenRequest).toHaveBeenCalled();
     });
 
-    it("should not initialize on non-Windows platforms", async () => {
+    it("should register autotype request listener on non-MAS macOS", async () => {
       mockPlatformUtilsService.getDevice.mockReturnValue(DeviceType.MacOsDesktop);
+      mockPlatformUtilsService.isMacAppStore.mockReturnValue(false);
+
+      await service.init();
+
+      expect(global.ipc.autofill.autotypeMvp.listenRequest).toHaveBeenCalled();
+    });
+
+    it("should not initialize on Mac App Store builds", async () => {
+      mockPlatformUtilsService.getDevice.mockReturnValue(DeviceType.MacOsDesktop);
+      mockPlatformUtilsService.isMacAppStore.mockReturnValue(true);
+
+      await service.init();
+
+      expect(global.ipc.autofill.autotypeMvp.listenRequest).not.toHaveBeenCalled();
+    });
+
+    it("should not initialize on Linux", async () => {
+      mockPlatformUtilsService.getDevice.mockReturnValue(DeviceType.LinuxDesktop);
 
       await service.init();
 
@@ -221,7 +206,7 @@ describe("DesktopAutotypeMvpService", () => {
       expect(global.ipc.autofill.autotypeMvp.configure).toHaveBeenCalled();
     });
 
-    it("should toggle autotype when feature enabled state changes", async () => {
+    it("should toggle autotype on when user setting is enabled and vault is unlocked", async () => {
       autotypeEnabledSubject.next(true);
 
       await service.init();
@@ -229,38 +214,19 @@ describe("DesktopAutotypeMvpService", () => {
       // Allow observables to emit
       await new Promise((resolve) => setTimeout(resolve, 0));
 
-      expect(global.ipc.autofill.autotypeMvp.toggle).toHaveBeenCalledWith(true);
-    });
-
-    it("should toggle autotype on when only the MVP feature flag is enabled", async () => {
-      autotypeEnabledSubject.next(true);
-      mvpFeatureFlagSubject.next(true);
-      gaFeatureFlagSubject.next(false);
-
-      await service.init();
-
-      // Allow observables to emit
-      await new Promise((resolve) => setTimeout(resolve, 0));
-
-      // MVP-only resolves to `Mvp` — the MVP hotkey must be armed
       expect(global.ipc.autofill.autotypeMvp.toggle).toHaveBeenCalledWith(true);
       expect(global.ipc.autofill.autotypeMvp.toggle).not.toHaveBeenCalledWith(false);
     });
 
-    it("should toggle autotype on regardless of the feature flag state", async () => {
+    it("should toggle autotype off when the vault is locked", async () => {
       autotypeEnabledSubject.next(true);
-      mvpFeatureFlagSubject.next(false);
-      gaFeatureFlagSubject.next(false);
+      activeAccountStatusSubject.next(AuthenticationStatus.Locked);
 
       await service.init();
 
-      // Allow observables to emit
       await new Promise((resolve) => setTimeout(resolve, 0));
 
-      // This fork does not gate autotype on the server feature flag state; the vault is
-      // unlocked and the user setting is on, so the MVP hotkey must be armed
-      expect(global.ipc.autofill.autotypeMvp.toggle).toHaveBeenCalledWith(true);
-      expect(global.ipc.autofill.autotypeMvp.toggle).not.toHaveBeenCalledWith(false);
+      expect(global.ipc.autofill.autotypeMvp.toggle).toHaveBeenCalledWith(false);
     });
 
     it("should enable autotype when policy is true and user setting is null", async () => {
