@@ -121,6 +121,18 @@ describe("AutotypeShortcutComponent on macOS", () => {
     expect(field.setShortcutForm.controls.shortcut.invalid).toBe(false);
     expect(emitted).toEqual([["Super", "K"]]);
   });
+
+  it("uses the macOS modifier description in the dialog", () => {
+    fixture.componentRef.setInput("inline", false);
+    fixture.detectChanges();
+
+    expect(TestBed.inject(I18nService).t).toHaveBeenCalledWith(
+      "editAutotypeKeyboardModifiersDescriptionMac",
+      undefined,
+      undefined,
+      undefined,
+    );
+  });
 });
 
 describe("AutotypeShortcutComponent", () => {

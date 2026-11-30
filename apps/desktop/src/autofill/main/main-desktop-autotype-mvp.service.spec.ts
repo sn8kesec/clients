@@ -250,24 +250,23 @@ describe("MainDesktopAutotypeMvpService", () => {
     });
   });
 
+  // Simulates the keyboard shortcut and returns the issued single-use requestId.
+  const pressAutotypeShortcut = (): string => {
+    if ((globalShortcut.register as jest.Mock).mock.calls.length === 0) {
+      const toggleHandler = ipcHandlers.get(AUTOTYPE_MVP_IPC_CHANNELS.TOGGLE);
+      toggleHandler({}, true);
+    }
+
+    const registeredCallback = (globalShortcut.register as jest.Mock).mock.calls[0][1];
+    registeredCallback();
+
+    const listenCalls = (mockWindowMain.win.webContents.send as jest.Mock).mock.calls.filter(
+      ([channel]) => channel === AUTOTYPE_MVP_IPC_CHANNELS.LISTEN,
+    );
+    return listenCalls[listenCalls.length - 1]?.[1]?.requestId;
+  };
+
   describe("EXECUTE handler", () => {
-    // Simulates the keyboard shortcut being pressed: registers the shortcut (if not already
-    // registered) and runs its callback, returning the issued single-use requestId.
-    const pressAutotypeShortcut = (): string => {
-      if ((globalShortcut.register as jest.Mock).mock.calls.length === 0) {
-        const toggleHandler = ipcHandlers.get(AUTOTYPE_MVP_IPC_CHANNELS.TOGGLE);
-        toggleHandler({}, true);
-      }
-
-      const registeredCallback = (globalShortcut.register as jest.Mock).mock.calls[0][1];
-      registeredCallback();
-
-      const listenCalls = (mockWindowMain.win.webContents.send as jest.Mock).mock.calls.filter(
-        ([channel]) => channel === AUTOTYPE_MVP_IPC_CHANNELS.LISTEN,
-      );
-      return listenCalls[listenCalls.length - 1]?.[1]?.requestId;
-    };
-
     it("should execute autotype with valid vault data and matching requestId", async () => {
       (autotype_mvp.getForegroundWindowTitle as jest.Mock).mockReturnValue("Notepad");
       const requestId = pressAutotypeShortcut();

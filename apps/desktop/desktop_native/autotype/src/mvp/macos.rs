@@ -417,9 +417,9 @@ impl EventOperations for MacEventOperations {
 /// holding from the autotype shortcut, so they type exactly the given text.
 fn private_event_source() -> CGEventSourceRef {
     static PRIVATE_SOURCE: OnceLock<usize> = OnceLock::new();
-    *PRIVATE_SOURCE.get_or_init(|| unsafe {
-        CGEventSourceCreate(K_CG_EVENT_SOURCE_STATE_PRIVATE) as usize
-    }) as CGEventSourceRef
+    *PRIVATE_SOURCE
+        .get_or_init(|| unsafe { CGEventSourceCreate(K_CG_EVENT_SOURCE_STATE_PRIVATE) as usize })
+        as CGEventSourceRef
 }
 
 /// Posts a key-down/key-up pair for `virtual_key`, optionally carrying `units` as the

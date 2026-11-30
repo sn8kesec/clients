@@ -111,7 +111,7 @@ export class AutotypeShortcutComponent {
   private readonly platformUtilsService = inject(PlatformUtilsService);
 
   // Super is stored on every platform but displayed as Cmd on macOS, matching the settings list.
-  private readonly isMac = this.platformUtilsService.getDevice() === DeviceType.MacOsDesktop;
+  readonly isMac = this.platformUtilsService.getDevice() === DeviceType.MacOsDesktop;
 
   private shortcutArray: string[] = [];
 

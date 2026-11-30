@@ -12,7 +12,7 @@ pub mod autotype_mvp {
     // so it runs on the libuv threadpool and resolves a Promise instead of freezing the JS
     // thread. A compute error rejects that Promise with the anyhow context preserved by the
     // `From<anyhow::Error>` conversion used above.
-    struct TypeInputTask {
+    pub struct TypeInputTask {
         input: Vec<u16>,
         keyboard_shortcut: Vec<String>,
     }
@@ -22,7 +22,10 @@ pub mod autotype_mvp {
         type JsValue = ();
 
         fn compute(&mut self) -> Result<()> {
-            Ok(autotype::mvp::type_input(&self.input, &self.keyboard_shortcut)?)
+            Ok(autotype::mvp::type_input(
+                &self.input,
+                &self.keyboard_shortcut,
+            )?)
         }
 
         fn resolve(&mut self, _env: Env, _output: ()) -> Result<()> {
@@ -30,11 +33,11 @@ pub mod autotype_mvp {
         }
     }
 
-    #[napi]
-    pub fn type_input(
-        input: Vec<u16>,
-        keyboard_shortcut: Vec<String>,
-    ) -> AsyncTask<TypeInputTask> {
-        AsyncTask::new(TypeInputTask { input, keyboard_shortcut })
+    #[napi(ts_return_type = "Promise<void>")]
+    pub fn type_input(input: Vec<u16>, keyboard_shortcut: Vec<String>) -> AsyncTask<TypeInputTask> {
+        AsyncTask::new(TypeInputTask {
+            input,
+            keyboard_shortcut,
+        })
     }
 }
