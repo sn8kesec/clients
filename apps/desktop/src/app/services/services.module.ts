@@ -694,6 +694,7 @@ const safeProviders: SafeProvider[] = [
       CipherServiceAbstraction,
       GlobalStateProvider,
       PlatformUtilsServiceAbstraction,
+      ConfigService,
       DesktopAutotypeDefaultSettingPolicy,
       LogService,
     ],

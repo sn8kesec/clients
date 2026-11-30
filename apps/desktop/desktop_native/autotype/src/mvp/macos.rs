@@ -13,10 +13,8 @@
 //! UTF-16 unit (or surrogate pair) as its own key-down/key-up pair with a non-navigation
 //! virtual key code so targets that inspect key codes do not misinterpret text characters.
 //!
-//! Before typing, after waiting for modifier release, and after any `Tab` separator, this
-//! implementation validates that the focused application PID, window identity, and window
-//! title match the target, that the focused application is not this process, and that the
-//! focused UI element is a text field.
+//! Before each event, this implementation checks the focused application, window, and field.
+//! Events are sent to the captured process, and `Tab` must move focus to another text field.
 
 use std::{
     ffi::c_void,
@@ -55,9 +53,6 @@ const K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION_STATE: u32 = 0;
 /// `kCGEventSourceStatePrivate`: an event state private to this process; events created
 /// from it do not inherit the user's held modifier keys.
 const K_CG_EVENT_SOURCE_STATE_PRIVATE: u32 = u32::MAX;
-
-/// `kCGHIDEventTap`: post events at the HID system tap, i.e. as if typed on the keyboard.
-const K_CG_HID_EVENT_TAP: u32 = 0;
 
 // CGEventFlags masks for the modifier keys.
 const K_CG_EVENT_FLAG_MASK_SHIFT: u64 = 0x0002_0000;
@@ -139,7 +134,7 @@ extern "C" {
     ) -> CGEventRef;
     fn CGEventKeyboardSetUnicodeString(event: CGEventRef, length: isize, string: *const u16);
     fn CGEventSetFlags(event: CGEventRef, flags: u64);
-    fn CGEventPost(tap: u32, event: CGEventRef);
+    fn CGEventPostToPid(pid: i32, event: CGEventRef);
     fn CGEventSourceFlagsState(state_id: u32) -> u64;
 }
 
@@ -186,6 +181,16 @@ struct FocusedTarget {
     window_token: Option<WindowToken>,
 }
 
+/// Target captured on the main thread before the typing task is queued.
+pub struct PreparedTarget(CapturedTarget);
+
+/// Consumes the captured target so later shortcuts cannot replace it in the worker queue.
+pub fn prepare_type_input() -> Result<PreparedTarget> {
+    take_captured_target()?
+        .map(PreparedTarget)
+        .ok_or_else(|| anyhow!("Autotype cancelled: no captured target is available."))
+}
+
 impl FocusedTarget {
     fn matches(&self, expected: &Self) -> bool {
         if self.pid != expected.pid {
@@ -204,7 +209,9 @@ impl FocusedTarget {
 
 struct CapturedTarget {
     target: FocusedTarget,
+    field: WindowToken,
     captured_at: Instant,
+    generation: u64,
 }
 
 fn last_captured_target() -> &'static Mutex<Option<CapturedTarget>> {
@@ -212,17 +219,19 @@ fn last_captured_target() -> &'static Mutex<Option<CapturedTarget>> {
     LAST_TARGET.get_or_init(|| Mutex::new(None))
 }
 
-fn store_captured_target(target: Option<FocusedTarget>) {
+fn store_captured_target(target: Option<(FocusedTarget, WindowToken)>) {
     let mut guard = last_captured_target()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    *guard = target.map(|target| CapturedTarget {
+    *guard = target.map(|(target, field)| CapturedTarget {
         target,
+        field,
         captured_at: Instant::now(),
+        generation: super::input_generation(),
     });
 }
 
-fn take_captured_target() -> Result<Option<FocusedTarget>> {
+fn take_captured_target() -> Result<Option<CapturedTarget>> {
     let mut guard = last_captured_target()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -230,7 +239,8 @@ fn take_captured_target() -> Result<Option<FocusedTarget>> {
         return Ok(None);
     };
     if captured.captured_at.elapsed() <= CAPTURED_TARGET_TTL {
-        Ok(Some(captured.target))
+        super::validate_input_generation(captured.generation)?;
+        Ok(Some(captured))
     } else {
         error!("Captured autotype target expired before typing began.");
         Err(anyhow!(
@@ -250,18 +260,35 @@ trait AxOperations {
     fn is_process_trusted() -> bool;
 
     /// The process id of the focused application, or `0` if it could not be read.
+    #[cfg(test)]
     fn focused_application_pid() -> i32;
 
     /// The AX role of the application's focused UI element (e.g. `AXTextField`), or an
     /// empty string if it could not be read.
+    #[cfg(test)]
     fn focused_element_role() -> String;
 
     /// The title of the focused (or main) window of the focused application, or an empty
     /// string if it could not be read.
+    #[cfg(test)]
     fn focused_window_title() -> String;
 
     /// An opaque handle identifying the focused (or main) window, or `None` if unavailable.
+    #[cfg(test)]
     fn focused_window_token() -> Option<WindowToken>;
+
+    #[cfg(test)]
+    fn focused_element_token() -> Option<WindowToken>;
+}
+
+struct FocusedState {
+    target: FocusedTarget,
+    element_token: Option<WindowToken>,
+    role: String,
+}
+
+trait SnapshotOperations {
+    fn focused_state(include_element: bool) -> Option<FocusedState>;
 }
 
 /// `EventOperations` provides an interface to the CoreGraphics event API for reading
@@ -272,10 +299,10 @@ trait EventOperations {
     fn source_flags_state() -> u64;
 
     /// Types the given UTF-16 code units into whatever has keyboard focus.
-    fn post_unicode_text(units: &[u16]);
+    fn post_unicode_text(pid: i32, units: &[u16]);
 
     /// Presses and releases a single virtual key (e.g. `Tab`) wherever has keyboard focus.
-    fn post_key_code(virtual_key: u16);
+    fn post_key_code(pid: i32, virtual_key: u16);
 }
 
 /// Default implementation of [`AxOperations`] backed by the AX API.
@@ -286,6 +313,7 @@ impl AxOperations for MacAxOperations {
         unsafe { AXIsProcessTrusted() != 0 }
     }
 
+    #[cfg(test)]
     fn focused_application_pid() -> i32 {
         unsafe {
             let Some(app) = focused_application() else {
@@ -301,6 +329,7 @@ impl AxOperations for MacAxOperations {
         }
     }
 
+    #[cfg(test)]
     fn focused_element_role() -> String {
         unsafe {
             let Some(app) = focused_application() else {
@@ -330,6 +359,7 @@ impl AxOperations for MacAxOperations {
         }
     }
 
+    #[cfg(test)]
     fn focused_window_title() -> String {
         unsafe {
             let Some(app) = focused_application() else {
@@ -343,12 +373,100 @@ impl AxOperations for MacAxOperations {
         }
     }
 
+    #[cfg(test)]
     fn focused_window_token() -> Option<WindowToken> {
         unsafe {
             let app = focused_application()?;
             let window = focused_window(&app)?;
             Some(WindowToken(WindowTokenInner::Ax(SendCfType(window))))
         }
+    }
+
+    #[cfg(test)]
+    fn focused_element_token() -> Option<WindowToken> {
+        unsafe {
+            let app = focused_application()?;
+            let element = focused_element(&app)?;
+            Some(WindowToken(WindowTokenInner::Ax(SendCfType(element))))
+        }
+    }
+}
+
+impl SnapshotOperations for MacAxOperations {
+    fn focused_state(include_element: bool) -> Option<FocusedState> {
+        unsafe {
+            let app = focused_application()?;
+            let mut pid = 0;
+            if AXUIElementGetPid(app.as_CFTypeRef(), &mut pid) != AX_SUCCESS || pid <= 0 {
+                return None;
+            }
+            let window = focused_window(&app)?;
+            let title = ax_copy_string_attribute(window.as_CFTypeRef(), AX_TITLE_ATTR)?;
+            let element = if include_element {
+                focused_element(&app)
+            } else {
+                None
+            };
+            let role = element
+                .as_ref()
+                .and_then(|e| ax_copy_string_attribute(e.as_CFTypeRef(), AX_ROLE_ATTR))
+                .unwrap_or_default();
+            if focused_application()? != app {
+                return None;
+            }
+            if focused_window(&app)? != window {
+                return None;
+            }
+            if include_element && focused_element(&app) != element {
+                return None;
+            }
+            Some(FocusedState {
+                target: FocusedTarget {
+                    pid,
+                    window_title: title,
+                    window_token: Some(WindowToken(WindowTokenInner::Ax(SendCfType(window)))),
+                },
+                element_token: element
+                    .map(|element| WindowToken(WindowTokenInner::Ax(SendCfType(element)))),
+                role,
+            })
+        }
+    }
+}
+
+#[cfg(test)]
+impl SnapshotOperations for MockAxOperations {
+    fn focused_state(include_element: bool) -> Option<FocusedState> {
+        let pid = Self::focused_application_pid();
+        if pid <= 0 || pid == std::process::id() as i32 {
+            return Some(FocusedState {
+                target: FocusedTarget {
+                    pid,
+                    window_title: String::new(),
+                    window_token: None,
+                },
+                element_token: None,
+                role: String::new(),
+            });
+        }
+        let role = if include_element {
+            Self::focused_element_role()
+        } else {
+            String::new()
+        };
+        Some(FocusedState {
+            target: FocusedTarget {
+                pid,
+                window_title: Self::focused_window_title(),
+                window_token: Self::focused_window_token(),
+            },
+            element_token: if role_is_text_field(&role) {
+                Self::focused_element_token()
+            } else {
+                None
+            },
+            role,
+        })
     }
 }
 
@@ -392,6 +510,19 @@ unsafe fn focused_window(app: &CFType) -> Option<CFType> {
         .or_else(|| ax_copy_attribute(app_ref, AX_MAIN_WINDOW_ATTR))
 }
 
+unsafe fn focused_element(app: &CFType) -> Option<CFType> {
+    let app_ref = app.as_CFTypeRef();
+    ax_copy_attribute(app_ref, AX_FOCUSED_UI_ELEMENT_ATTR).or_else(|| {
+        let attr = CFString::new(AX_MANUAL_ACCESSIBILITY_ATTR);
+        let _ = AXUIElementSetAttributeValue(
+            app_ref,
+            attr.as_concrete_TypeRef(),
+            CFBoolean::true_value().as_CFTypeRef(),
+        );
+        ax_copy_attribute(app_ref, AX_FOCUSED_UI_ELEMENT_ATTR)
+    })
+}
+
 /// Default implementation of [`EventOperations`] backed by the CGEvent API.
 struct MacEventOperations;
 
@@ -400,12 +531,12 @@ impl EventOperations for MacEventOperations {
         unsafe { CGEventSourceFlagsState(K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION_STATE) }
     }
 
-    fn post_unicode_text(units: &[u16]) {
-        post_key_event(K_VK_NONE, Some(units));
+    fn post_unicode_text(pid: i32, units: &[u16]) {
+        post_key_event(pid, K_VK_NONE, Some(units));
     }
 
-    fn post_key_code(virtual_key: u16) {
-        post_key_event(virtual_key, None);
+    fn post_key_code(pid: i32, virtual_key: u16) {
+        post_key_event(pid, virtual_key, None);
         if virtual_key == K_VK_TAB {
             sleep(POST_TAB_SETTLE_PAUSE);
         }
@@ -424,7 +555,7 @@ fn private_event_source() -> CGEventSourceRef {
 
 /// Posts a key-down/key-up pair for `virtual_key`, optionally carrying `units` as the
 /// event's unicode string. Empty flags are set explicitly so no modifiers are included.
-fn post_key_event(virtual_key: u16, units: Option<&[u16]>) {
+fn post_key_event(pid: i32, virtual_key: u16, units: Option<&[u16]>) {
     let source = private_event_source();
     for key_down in [true, false] {
         unsafe {
@@ -438,7 +569,7 @@ fn post_key_event(virtual_key: u16, units: Option<&[u16]>) {
             if let Some(units) = units {
                 CGEventKeyboardSetUnicodeString(event, units.len() as isize, units.as_ptr());
             }
-            CGEventPost(K_CG_HID_EVENT_TAP, event);
+            CGEventPostToPid(pid, event);
             CFRelease(event as CFTypeRef);
         }
     }
@@ -451,15 +582,13 @@ fn post_key_event(virtual_key: u16, units: Option<&[u16]>) {
 ///
 /// # Errors
 ///
-/// Returns an `anyhow::Error` if this process does not hold the macOS Accessibility
-/// permission. An unreadable window title is not an error; it is returned as an empty
-/// string, matching the Win32 implementation's behavior of returning whatever
-/// `GetWindowTextW` reports.
+/// Returns an error if Accessibility permission is missing or the focused target cannot
+/// be identified.
 pub fn get_foreground_window_title() -> Result<String> {
     get_foreground_window_title_impl::<MacAxOperations>()
 }
 
-fn get_foreground_window_title_impl<A: AxOperations>() -> Result<String> {
+fn get_foreground_window_title_impl<A: AxOperations + SnapshotOperations>() -> Result<String> {
     if !A::is_process_trusted() {
         store_captured_target(None);
         error!("The Accessibility permission is required for Autotype.");
@@ -470,7 +599,15 @@ fn get_foreground_window_title_impl<A: AxOperations>() -> Result<String> {
         ));
     }
 
-    let pid = A::focused_application_pid();
+    store_captured_target(None);
+    let state = A::focused_state(true)
+        .ok_or_else(|| anyhow!("Autotype cancelled: could not identify the focused window."))?;
+    let pid = state.target.pid;
+    if pid <= 0 {
+        return Err(anyhow!(
+            "Autotype cancelled: could not identify the focused application."
+        ));
+    }
     if pid == std::process::id() as i32 {
         store_captured_target(None);
         error!(
@@ -482,17 +619,11 @@ fn get_foreground_window_title_impl<A: AxOperations>() -> Result<String> {
         ));
     }
 
-    let title = A::focused_window_title();
-    let window_token = A::focused_window_token();
-
-    if pid > 0 && !title.is_empty() {
-        store_captured_target(Some(FocusedTarget {
-            pid,
-            window_title: title.clone(),
-            window_token,
-        }));
-    } else {
-        store_captured_target(None);
+    let title = state.target.window_title.clone();
+    if !title.is_empty() && state.target.window_token.is_some() && role_is_text_field(&state.role) {
+        if let Some(field) = state.element_token {
+            store_captured_target(Some((state.target, field)));
+        }
     }
 
     debug!(empty = title.is_empty(), "Got the focused window title.");
@@ -516,7 +647,19 @@ fn get_foreground_window_title_impl<A: AxOperations>() -> Result<String> {
 /// application is this process or cannot be identified, or if another autotype session is
 /// in progress. The input itself is never logged.
 pub fn type_input(input: &[u16], keyboard_shortcut: &[String]) -> Result<()> {
-    type_input_impl::<MacAxOperations, MacEventOperations>(input, keyboard_shortcut)
+    type_input_prepared(input, keyboard_shortcut, prepare_type_input()?)
+}
+
+pub fn type_input_prepared(
+    input: &[u16],
+    keyboard_shortcut: &[String],
+    target: PreparedTarget,
+) -> Result<()> {
+    type_input_with_target::<MacAxOperations, MacEventOperations>(
+        input,
+        keyboard_shortcut,
+        Some(target),
+    )
 }
 
 /// Whether an autotype session is currently running. Sessions run on the libuv threadpool
@@ -533,9 +676,19 @@ impl Drop for InProgressGuard {
     }
 }
 
-fn type_input_impl<A: AxOperations, E: EventOperations>(
+#[cfg(test)]
+fn type_input_impl<A: AxOperations + SnapshotOperations, E: EventOperations>(
     input: &[u16],
     keyboard_shortcut: &[String],
+) -> Result<()> {
+    let target = take_captured_target()?.map(PreparedTarget);
+    type_input_with_target::<A, E>(input, keyboard_shortcut, target)
+}
+
+fn type_input_with_target<A: AxOperations + SnapshotOperations, E: EventOperations>(
+    input: &[u16],
+    keyboard_shortcut: &[String],
+    captured_target: Option<PreparedTarget>,
 ) -> Result<()> {
     if AUTOTYPE_IN_PROGRESS
         .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
@@ -547,8 +700,6 @@ fn type_input_impl<A: AxOperations, E: EventOperations>(
     }
     let _in_progress_guard = InProgressGuard;
 
-    let captured_target = take_captured_target()?;
-
     if !A::is_process_trusted() {
         error!("The Accessibility permission is required for Autotype.");
         return Err(anyhow!(
@@ -558,27 +709,72 @@ fn type_input_impl<A: AxOperations, E: EventOperations>(
         ));
     }
 
-    let (baseline, role) = validate_focused_target::<A>(captured_target.as_ref())?;
+    if captured_target
+        .as_ref()
+        .is_some_and(|target| target.0.captured_at.elapsed() > CAPTURED_TARGET_TTL)
+    {
+        return Err(anyhow!(
+            "Autotype cancelled: the autotype request expired before typing started."
+        ));
+    }
+    if let Some(target) = &captured_target {
+        super::validate_input_generation(target.0.generation)?;
+    }
+    let (baseline, mut field, role) =
+        validate_focused_target::<A>(captured_target.as_ref().map(|target| &target.0.target))?;
+    if captured_target
+        .as_ref()
+        .is_some_and(|target| target.0.field != field)
+    {
+        return Err(anyhow!(
+            "Autotype cancelled: the focused field changed before typing."
+        ));
+    }
 
     wait_for_modifier_release::<E>(shortcut_modifier_flags(keyboard_shortcut))?;
 
     // Revalidate after waiting for modifier release in case focus shifted during the wait.
-    validate_focused_target::<A>(Some(&baseline))?;
+    let (_, current_field, _) = validate_focused_target::<A>(Some(&baseline))?;
+    if current_field != field {
+        return Err(anyhow!(
+            "Autotype cancelled: the focused field changed before typing."
+        ));
+    }
 
     // The input holds vault secrets; log only its length.
     debug!(input_len = input.len(), role = %role, "Typing into the focused element.");
 
-    let mut recheck_before_next_text = false;
     for units in group_utf16(input) {
+        if let Some(target) = &captured_target {
+            super::validate_input_generation(target.0.generation)?;
+        }
+        let (_, current_field, _) = validate_focused_target::<A>(Some(&baseline))?;
+        if current_field != field {
+            return Err(anyhow!(
+                "Autotype cancelled: the focused field changed during typing."
+            ));
+        }
         if units.len() == 1 && units[0] == TAB_CODE_UNIT {
-            E::post_key_code(K_VK_TAB);
-            recheck_before_next_text = true;
-        } else {
-            if recheck_before_next_text {
-                validate_focused_target::<A>(Some(&baseline))?;
-                recheck_before_next_text = false;
+            E::post_key_code(baseline.pid, K_VK_TAB);
+            let start = Instant::now();
+            loop {
+                if let Some(target) = &captured_target {
+                    super::validate_input_generation(target.0.generation)?;
+                }
+                let (_, next_field, _) = validate_focused_target::<A>(Some(&baseline))?;
+                if next_field != field {
+                    field = next_field;
+                    break;
+                }
+                if start.elapsed() >= Duration::from_millis(250) {
+                    return Err(anyhow!(
+                        "Autotype cancelled: Tab did not move focus to another text field."
+                    ));
+                }
+                sleep(Duration::from_millis(20));
             }
-            E::post_unicode_text(&units);
+        } else {
+            E::post_unicode_text(baseline.pid, &units);
         }
     }
 
@@ -590,10 +786,13 @@ fn type_input_impl<A: AxOperations, E: EventOperations>(
 /// Validates that the currently focused application is another valid process, matches
 /// `expected` when provided (PID, window identity, and title), and has keyboard focus on a
 /// text field.
-fn validate_focused_target<A: AxOperations>(
+fn validate_focused_target<A: AxOperations + SnapshotOperations>(
     expected: Option<&FocusedTarget>,
-) -> Result<(FocusedTarget, String)> {
-    let focused_pid = A::focused_application_pid();
+) -> Result<(FocusedTarget, WindowToken, String)> {
+    let state = A::focused_state(true).ok_or_else(|| {
+        anyhow!("Autotype cancelled: could not identify the focused application or window.")
+    })?;
+    let focused_pid = state.target.pid;
     if focused_pid <= 0 {
         error!(focused_pid, "Could not identify the focused application.");
         return Err(anyhow!(
@@ -610,11 +809,7 @@ fn validate_focused_target<A: AxOperations>(
         ));
     }
 
-    let current = FocusedTarget {
-        pid: focused_pid,
-        window_title: A::focused_window_title(),
-        window_token: A::focused_window_token(),
-    };
+    let current = state.target;
 
     if let Some(expected) = expected {
         if !current.matches(expected) {
@@ -629,7 +824,7 @@ fn validate_focused_target<A: AxOperations>(
         }
     }
 
-    let role = A::focused_element_role();
+    let role = state.role;
     if role.is_empty() {
         error!("Could not read the focused element of the target application.");
         return Err(anyhow!(
@@ -646,7 +841,10 @@ fn validate_focused_target<A: AxOperations>(
         ));
     }
 
-    Ok((current, role))
+    let field = state
+        .element_token
+        .ok_or_else(|| anyhow!("Autotype cancelled: could not identify the focused field."))?;
+    Ok((current, field, role))
 }
 
 /// Waits briefly for the user to release the shortcut's modifier keys so they do not
@@ -740,6 +938,269 @@ mod tests {
     }
 
     #[test]
+    #[serial]
+    fn prepared_targets_are_bound_before_another_shortcut() {
+        clear_captured_target();
+        assert!(prepare_type_input().is_err());
+        store_captured_target(Some((
+            FocusedTarget {
+                pid: 111,
+                window_title: "First".into(),
+                window_token: mock_token(1),
+            },
+            mock_token(10).unwrap(),
+        )));
+        let first = prepare_type_input().unwrap();
+        store_captured_target(Some((
+            FocusedTarget {
+                pid: 222,
+                window_title: "Second".into(),
+                window_token: mock_token(2),
+            },
+            mock_token(20).unwrap(),
+        )));
+        let second = prepare_type_input().unwrap();
+        assert_eq!(first.0.target.pid, 111);
+        assert_eq!(second.0.target.pid, 222);
+        assert!(prepare_type_input().is_err());
+    }
+
+    #[test]
+    #[serial]
+    fn refuses_a_queued_target_after_it_expires() {
+        clear_captured_target();
+        store_captured_target(Some((
+            FocusedTarget {
+                pid: 1234,
+                window_title: "Login".into(),
+                window_token: mock_token(1),
+            },
+            mock_token(1).unwrap(),
+        )));
+        let mut target = prepare_type_input().unwrap();
+        target.0.captured_at = Instant::now() - CAPTURED_TARGET_TTL - Duration::from_secs(1);
+        let trusted = MockAxOperations::is_process_trusted_context();
+        trusted.expect().returning(|| true);
+        let error = type_input_with_target::<MockAxOperations, MockEventOperations>(
+            &[0x61],
+            &[],
+            Some(target),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("request expired"));
+    }
+
+    #[test]
+    #[serial]
+    fn refuses_a_queued_target_after_autotype_is_disabled() {
+        clear_captured_target();
+        store_captured_target(Some((
+            FocusedTarget {
+                pid: 1234,
+                window_title: "Login".into(),
+                window_token: mock_token(1),
+            },
+            mock_token(1).unwrap(),
+        )));
+        let target = prepare_type_input().unwrap();
+        super::super::cancel_pending_input();
+        let trusted = MockAxOperations::is_process_trusted_context();
+        trusted.expect().returning(|| true);
+        let error = type_input_with_target::<MockAxOperations, MockEventOperations>(
+            &[0x61],
+            &[],
+            Some(target),
+        )
+        .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("disabled or the vault was locked"));
+    }
+
+    #[test]
+    #[serial]
+    fn stops_typing_when_autotype_is_disabled() {
+        clear_captured_target();
+        store_captured_target(Some((
+            FocusedTarget {
+                pid: 1234,
+                window_title: "Login".into(),
+                window_token: mock_token(1),
+            },
+            mock_token(1).unwrap(),
+        )));
+        let target = prepare_type_input().unwrap();
+        let trusted = MockAxOperations::is_process_trusted_context();
+        trusted.expect().returning(|| true);
+        let pid = MockAxOperations::focused_application_pid_context();
+        pid.expect().returning(|| 1234);
+        let title = MockAxOperations::focused_window_title_context();
+        title.expect().returning(|| "Login".into());
+        let window = MockAxOperations::focused_window_token_context();
+        window.expect().returning(|| mock_token(1));
+        let role = MockAxOperations::focused_element_role_context();
+        role.expect().returning(|| "AXTextField".into());
+        let field = MockAxOperations::focused_element_token_context();
+        field.expect().returning(|| mock_token(1));
+        let text = MockEventOperations::post_unicode_text_context();
+        text.expect().once().returning(|_, _| {
+            super::super::cancel_pending_input();
+        });
+
+        let error = type_input_with_target::<MockAxOperations, MockEventOperations>(
+            &[0x61, 0x62],
+            &[],
+            Some(target),
+        )
+        .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("disabled or the vault was locked"));
+    }
+
+    #[test]
+    #[serial]
+    fn stops_after_tab_when_autotype_is_disabled() {
+        clear_captured_target();
+        store_captured_target(Some((
+            FocusedTarget {
+                pid: 1234,
+                window_title: "Login".into(),
+                window_token: mock_token(1),
+            },
+            mock_token(1).unwrap(),
+        )));
+        let target = prepare_type_input().unwrap();
+        let trusted = MockAxOperations::is_process_trusted_context();
+        trusted.expect().returning(|| true);
+        let pid = MockAxOperations::focused_application_pid_context();
+        pid.expect().returning(|| 1234);
+        let title = MockAxOperations::focused_window_title_context();
+        title.expect().returning(|| "Login".into());
+        let window = MockAxOperations::focused_window_token_context();
+        window.expect().returning(|| mock_token(1));
+        let role = MockAxOperations::focused_element_role_context();
+        role.expect().returning(|| "AXTextField".into());
+        let field = MockAxOperations::focused_element_token_context();
+        field.expect().returning(|| mock_token(1));
+        let text = MockEventOperations::post_unicode_text_context();
+        text.expect().times(0);
+        let key = MockEventOperations::post_key_code_context();
+        key.expect().once().returning(|_, _| {
+            super::super::cancel_pending_input();
+        });
+
+        let error = type_input_with_target::<MockAxOperations, MockEventOperations>(
+            &[TAB_CODE_UNIT, 0x70],
+            &[],
+            Some(target),
+        )
+        .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("disabled or the vault was locked"));
+    }
+
+    #[test]
+    #[serial]
+    fn refuses_if_field_changes_while_the_task_is_queued() {
+        clear_captured_target();
+        store_captured_target(Some((
+            FocusedTarget {
+                pid: 1234,
+                window_title: "Login".into(),
+                window_token: mock_token(1),
+            },
+            mock_token(1).unwrap(),
+        )));
+        let target = prepare_type_input().unwrap();
+        let trusted = MockAxOperations::is_process_trusted_context();
+        trusted.expect().returning(|| true);
+        let pid = MockAxOperations::focused_application_pid_context();
+        pid.expect().returning(|| 1234);
+        let title = MockAxOperations::focused_window_title_context();
+        title.expect().returning(|| "Login".into());
+        let window = MockAxOperations::focused_window_token_context();
+        window.expect().returning(|| mock_token(1));
+        let role = MockAxOperations::focused_element_role_context();
+        role.expect().returning(|| "AXTextField".into());
+        let field = MockAxOperations::focused_element_token_context();
+        field.expect().returning(|| mock_token(2));
+        let error = type_input_with_target::<MockAxOperations, MockEventOperations>(
+            &[0x61],
+            &[],
+            Some(target),
+        )
+        .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("focused field changed before typing"));
+    }
+
+    #[test]
+    #[serial]
+    fn refuses_password_when_tab_does_not_change_fields() {
+        clear_captured_target();
+        let trusted = MockAxOperations::is_process_trusted_context();
+        trusted.expect().returning(|| true);
+        let pid = MockAxOperations::focused_application_pid_context();
+        pid.expect().returning(|| 1234);
+        let title = MockAxOperations::focused_window_title_context();
+        title.expect().returning(|| "Login".to_string());
+        let window = MockAxOperations::focused_window_token_context();
+        window.expect().returning(|| mock_token(1));
+        let role = MockAxOperations::focused_element_role_context();
+        role.expect().returning(|| "AXTextField".to_string());
+        let field = MockAxOperations::focused_element_token_context();
+        field.expect().returning(|| mock_token(1));
+        let text = MockEventOperations::post_unicode_text_context();
+        text.expect().times(2).returning(|_, _| ());
+        let key = MockEventOperations::post_key_code_context();
+        key.expect().once().returning(|_, _| ());
+
+        let input: Vec<u16> = "us\tpw".encode_utf16().collect();
+        let error =
+            type_input_impl::<MockAxOperations, MockEventOperations>(&input, &[]).unwrap_err();
+        assert!(error.to_string().contains("Tab did not move focus"));
+    }
+
+    #[test]
+    #[serial]
+    fn stops_password_when_focus_changes_between_characters() {
+        clear_captured_target();
+        let trusted = MockAxOperations::is_process_trusted_context();
+        trusted.expect().returning(|| true);
+        let pid = MockAxOperations::focused_application_pid_context();
+        pid.expect().returning(|| 1234);
+        let title = MockAxOperations::focused_window_title_context();
+        title.expect().returning(|| "Login".to_string());
+        let window = MockAxOperations::focused_window_token_context();
+        window.expect().returning(|| mock_token(1));
+        let role = MockAxOperations::focused_element_role_context();
+        role.expect().returning(|| "AXTextField".to_string());
+        let calls = AtomicUsize::new(0);
+        let field = MockAxOperations::focused_element_token_context();
+        field
+            .expect()
+            .returning(move || match calls.fetch_add(1, Ordering::SeqCst) {
+                0..=4 => mock_token(1),
+                5..=6 => mock_token(2),
+                _ => mock_token(3),
+            });
+        let text = MockEventOperations::post_unicode_text_context();
+        text.expect().times(3).returning(|_, _| ());
+        let key = MockEventOperations::post_key_code_context();
+        key.expect().once().returning(|_, _| ());
+
+        let input: Vec<u16> = "us\tpw".encode_utf16().collect();
+        let error =
+            type_input_impl::<MockAxOperations, MockEventOperations>(&input, &[]).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("focused field changed during typing"));
+    }
+
+    #[test]
     fn shortcut_modifier_flags_combines_modifiers() {
         assert_eq!(
             shortcut_modifier_flags(&["Control".to_string(), "Alt".to_string(), "B".to_string()]),
@@ -821,6 +1282,11 @@ mod tests {
         let pid_ctx = MockAxOperations::focused_application_pid_context();
         pid_ctx.checkpoint();
         pid_ctx.expect().returning(|| 1234);
+
+        let role_ctx = MockAxOperations::focused_element_role_context();
+        role_ctx.expect().returning(|| "AXTextField".to_string());
+        let field_ctx = MockAxOperations::focused_element_token_context();
+        field_ctx.expect().returning(|| mock_token(1));
 
         let title_ctx = MockAxOperations::focused_window_title_context();
         title_ctx.checkpoint();
@@ -1015,6 +1481,9 @@ mod tests {
         role_ctx.checkpoint();
         role_ctx.expect().returning(|| "AXTextField".to_string());
 
+        let field_ctx = MockAxOperations::focused_element_token_context();
+        field_ctx.expect().returning(|| mock_token(1));
+
         let flags_ctx = MockEventOperations::source_flags_state_context();
         flags_ctx.checkpoint();
         flags_ctx
@@ -1052,6 +1521,11 @@ mod tests {
         let title_ctx = MockAxOperations::focused_window_title_context();
         title_ctx.checkpoint();
         title_ctx.expect().returning(|| "Login".to_string());
+
+        let role_ctx = MockAxOperations::focused_element_role_context();
+        role_ctx.expect().returning(|| "AXTextField".to_string());
+        let field_ctx = MockAxOperations::focused_element_token_context();
+        field_ctx.expect().returning(|| mock_token(1));
 
         let token_calls = AtomicUsize::new(0);
         let token_ctx = MockAxOperations::focused_window_token_context();
@@ -1111,6 +1585,9 @@ mod tests {
         role_ctx.checkpoint();
         role_ctx.expect().returning(|| "AXTextField".to_string());
 
+        let field_ctx = MockAxOperations::focused_element_token_context();
+        field_ctx.expect().returning(|| mock_token(1));
+
         let flags_ctx = MockEventOperations::source_flags_state_context();
         flags_ctx.checkpoint();
         flags_ctx.expect().returning(|| 0);
@@ -1156,12 +1633,15 @@ mod tests {
         let role_ctx = MockAxOperations::focused_element_role_context();
         role_ctx.checkpoint();
         role_ctx.expect().returning(move || {
-            if role_calls.fetch_add(1, Ordering::SeqCst) < 2 {
+            if role_calls.fetch_add(1, Ordering::SeqCst) < 5 {
                 "AXTextField".to_string()
             } else {
                 "AXButton".to_string()
             }
         });
+
+        let field_ctx = MockAxOperations::focused_element_token_context();
+        field_ctx.expect().returning(|| mock_token(1));
 
         let flags_ctx = MockEventOperations::source_flags_state_context();
         flags_ctx.checkpoint();
@@ -1170,11 +1650,11 @@ mod tests {
         // Only the 2 username characters ("us") and the Tab should be posted; "pw" is blocked.
         let text_ctx = MockEventOperations::post_unicode_text_context();
         text_ctx.checkpoint();
-        text_ctx.expect().times(2).returning(|_| ());
+        text_ctx.expect().times(2).returning(|_, _| ());
 
         let key_ctx = MockEventOperations::post_key_code_context();
         key_ctx.checkpoint();
-        key_ctx.expect().times(1).returning(|_| ());
+        key_ctx.expect().times(1).returning(|_, _| ());
 
         let input: Vec<u16> = "us\tpw".encode_utf16().collect();
         let error = type_input_impl::<MockAxOperations, MockEventOperations>(
@@ -1219,6 +1699,16 @@ mod tests {
         role_ctx.checkpoint();
         role_ctx.expect().returning(|| "AXTextField".to_string());
 
+        let field_calls = AtomicUsize::new(0);
+        let field_ctx = MockAxOperations::focused_element_token_context();
+        field_ctx.expect().returning(move || {
+            if field_calls.fetch_add(1, Ordering::SeqCst) < 6 {
+                mock_token(1)
+            } else {
+                mock_token(2)
+            }
+        });
+
         // The modifiers of the shortcut are already released.
         let flags_ctx = MockEventOperations::source_flags_state_context();
         flags_ctx.checkpoint();
@@ -1227,11 +1717,11 @@ mod tests {
         // "us" + Tab + "pw": four unicode characters and one Tab key code.
         let text_ctx = MockEventOperations::post_unicode_text_context();
         text_ctx.checkpoint();
-        text_ctx.expect().times(4).returning(|_| ());
+        text_ctx.expect().times(4).returning(|_, _| ());
 
         let key_ctx = MockEventOperations::post_key_code_context();
         key_ctx.checkpoint();
-        key_ctx.expect().times(1).returning(|_| ());
+        key_ctx.expect().times(1).returning(|_, _| ());
 
         assert_eq!(
             get_foreground_window_title_impl::<MockAxOperations>().unwrap(),

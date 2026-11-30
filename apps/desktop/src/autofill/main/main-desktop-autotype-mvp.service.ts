@@ -71,19 +71,23 @@ export class MainDesktopAutotypeMvpService {
         return;
       }
 
-      const { windowTitle: expectedWindowTitle } = this.pendingRequest;
       this.pendingRequest = null;
 
       if (
+        typeof vaultData.username === "string" &&
+        typeof vaultData.password === "string" &&
         stringIsNotUndefinedNullAndEmpty(vaultData.username) &&
         stringIsNotUndefinedNullAndEmpty(vaultData.password)
       ) {
+        if (vaultData.username.includes("\t") || vaultData.password.includes("\t")) {
+          const message =
+            "Autotype cancelled: usernames and passwords cannot contain tab characters.";
+          this.logService.error(message);
+          this.reportAutotypeError(message);
+          return;
+        }
         // The returned promise never rejects: every failure is caught and reported inside.
-        void this.doAutotype(
-          vaultData,
-          expectedWindowTitle,
-          this.autotypeKeyboardShortcut.getArrayFormat(),
-        );
+        void this.doAutotype(vaultData, this.autotypeKeyboardShortcut.getArrayFormat());
       }
     });
 
@@ -118,6 +122,7 @@ export class MainDesktopAutotypeMvpService {
   // Deregister the keyboard shortcut if registered and invalidate any in-flight request.
   disableAutotype() {
     this.pendingRequest = null;
+    autotype_mvp.cancelPendingInput();
     const formattedKeyboardShortcut = this.autotypeKeyboardShortcut.getElectronFormat();
 
     if (globalShortcut.isRegistered(formattedKeyboardShortcut)) {
@@ -217,38 +222,7 @@ export class MainDesktopAutotypeMvpService {
     }
   }
 
-  private async doAutotype(
-    vaultData: AutotypeVaultData,
-    expectedWindowTitle: string,
-    keyboardShortcut: string[],
-  ) {
-    // On non-macOS platforms, re-verify the foreground window title before typing.
-    // On macOS, `getForegroundWindowTitle()` already captured the focused PID, AX window
-    // identity, and title at shortcut press, and `typeInput()` atomically validates and
-    // consumes that snapshot before typing, after waiting for modifiers, and after Tab.
-    if (process.platform !== "darwin") {
-      let currentWindowTitle: string;
-      try {
-        currentWindowTitle = autotype_mvp.getForegroundWindowTitle();
-      } catch (error) {
-        const message = this.formatNativeError(error);
-        this.logService.error(message);
-        this.reportAutotypeError(message);
-        return;
-      }
-
-      if (
-        !stringIsNotUndefinedNullAndEmpty(currentWindowTitle) ||
-        currentWindowTitle !== expectedWindowTitle
-      ) {
-        const message =
-          "Autotype cancelled: the focused window changed since the keyboard shortcut was pressed.";
-        this.logService.error(message);
-        this.reportAutotypeError(message);
-        return;
-      }
-    }
-
+  private async doAutotype(vaultData: AutotypeVaultData, keyboardShortcut: string[]) {
     const TAB = "\t";
     const inputPattern = vaultData.username + TAB + vaultData.password;
     const inputArray = new Array<number>(inputPattern.length);

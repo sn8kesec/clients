@@ -7,7 +7,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VIRTUAL_KEY,
 };
 
-use super::{ErrorOperations, KeyboardShortcutInput, Win32ErrorOperations};
+use super::{
+    foreground_identity, ErrorOperations, KeyboardShortcutInput, PreparedTarget,
+    Win32ErrorOperations,
+};
 use crate::mvp::get_numeric_modifier_key;
 
 const IS_VIRTUAL_KEY: bool = true;
@@ -45,7 +48,21 @@ impl InputOperations for Win32InputOperations {
 /// `keyboard_shortcut` is a vector of valid shortcut keys.
 ///
 /// <https://learn.microsoft.com/en-in/windows/win32/api/winuser/nf-winuser-sendinput>
-pub(super) fn type_input(input: &[u16], keyboard_shortcut: &[KeyboardShortcutInput]) -> Result<()> {
+pub(super) fn type_input(
+    input: &[u16],
+    keyboard_shortcut: &[KeyboardShortcutInput],
+    target: &PreparedTarget,
+) -> Result<()> {
+    type_input_with::<Win32InputOperations, Win32ErrorOperations>(input, keyboard_shortcut, || {
+        target.validate(foreground_identity(), std::time::Instant::now())
+    })
+}
+
+fn type_input_with<I: InputOperations, E: ErrorOperations>(
+    input: &[u16],
+    keyboard_shortcut: &[KeyboardShortcutInput],
+    validate: impl FnOnce() -> Result<()>,
+) -> Result<()> {
     // the length of this vec is always shortcut keys to release + (2x length of input chars)
     let mut keyboard_inputs: Vec<INPUT> =
         Vec::with_capacity(keyboard_shortcut.len() + (input.len() * 2));
@@ -57,7 +74,8 @@ pub(super) fn type_input(input: &[u16], keyboard_shortcut: &[KeyboardShortcutInp
 
     add_input(input, &mut keyboard_inputs);
 
-    send_input::<Win32InputOperations, Win32ErrorOperations>(&keyboard_inputs)
+    validate()?;
+    send_input::<I, E>(&keyboard_inputs)
 }
 
 // Add key "down" and "up" inputs for the input
@@ -230,6 +248,19 @@ mod tests {
 
     use super::*;
     use crate::mvp::windowing::MockErrorOperations;
+
+    #[test]
+    #[serial]
+    fn focus_refusal_prevents_send_input() {
+        let send = MockInputOperations::send_input_context();
+        send.expect().times(0);
+        let result = type_input_with::<MockInputOperations, MockErrorOperations>(
+            &[b'a' as u16],
+            &[],
+            || Err(anyhow!("target changed")),
+        );
+        assert!(result.unwrap_err().to_string().contains("target changed"));
+    }
 
     #[test]
     fn get_alphabetic_hot_key_succeeds() {

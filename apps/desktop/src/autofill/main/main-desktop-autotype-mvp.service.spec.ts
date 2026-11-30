@@ -40,6 +40,7 @@ jest.mock("electron", () => ({
 jest.mock("@bitwarden/desktop-napi", () => ({
   autotype_mvp: {
     getForegroundWindowTitle: jest.fn(),
+    cancelPendingInput: jest.fn(),
     typeInput: jest.fn(),
   },
 }));
@@ -340,12 +341,12 @@ describe("MainDesktopAutotypeMvpService", () => {
       );
     });
 
-    it("should not execute autotype when the focused window changed since the shortcut was pressed", () => {
+    it("reports a native refusal when the focused window changes", async () => {
       (autotype_mvp.getForegroundWindowTitle as jest.Mock).mockReturnValue("Notepad");
       const requestId = pressAutotypeShortcut();
-
-      // The user switched applications between the shortcut and the response.
-      (autotype_mvp.getForegroundWindowTitle as jest.Mock).mockReturnValue("Slack");
+      (autotype_mvp.typeInput as jest.Mock).mockRejectedValueOnce(
+        new Error("Autotype cancelled: the focused window changed before typing."),
+      );
 
       const vaultData: AutotypeExecuteRequest = {
         requestId,
@@ -355,16 +356,18 @@ describe("MainDesktopAutotypeMvpService", () => {
 
       const executeHandler = ipcHandlers.get(AUTOTYPE_MVP_IPC_CHANNELS.EXECUTE);
       executeHandler({}, vaultData);
+      await Promise.resolve();
 
-      expect(autotype_mvp.typeInput).not.toHaveBeenCalled();
+      expect(autotype_mvp.getForegroundWindowTitle).toHaveBeenCalledTimes(1);
+      expect(autotype_mvp.typeInput).toHaveBeenCalledTimes(1);
       expect(mockLogService.error).toHaveBeenCalledWith(
-        "Autotype cancelled: the focused window changed since the keyboard shortcut was pressed.",
+        "Autotype cancelled: the focused window changed before typing.",
       );
       expect(mockWindowMain.win.webContents.send).toHaveBeenCalledWith("messagingService", {
         command: "showToast",
         type: "error",
         title: "Autotype",
-        text: "Autotype cancelled: the focused window changed since the keyboard shortcut was pressed.",
+        text: "Autotype cancelled: the focused window changed before typing.",
       });
     });
 
@@ -403,6 +406,27 @@ describe("MainDesktopAutotypeMvpService", () => {
         type: "error",
         title: "Autotype",
         text: "Autotype cancelled: the focused element is not a text field.",
+      });
+    });
+
+    it.each([
+      ["username", "test\tuser", "testpass"],
+      ["password", "testuser", "test\tpass"],
+    ])("should reject a tab in the %s", (_field, username, password) => {
+      (autotype_mvp.getForegroundWindowTitle as jest.Mock).mockReturnValue("Notepad");
+      const requestId = pressAutotypeShortcut();
+      const executeHandler = ipcHandlers.get(AUTOTYPE_MVP_IPC_CHANNELS.EXECUTE);
+
+      executeHandler({}, { requestId, username, password });
+
+      const message = "Autotype cancelled: usernames and passwords cannot contain tab characters.";
+      expect(autotype_mvp.typeInput).not.toHaveBeenCalled();
+      expect(mockLogService.error).toHaveBeenCalledWith(message);
+      expect(mockWindowMain.win.webContents.send).toHaveBeenCalledWith("messagingService", {
+        command: "showToast",
+        type: "error",
+        title: "Autotype",
+        text: message,
       });
     });
 
@@ -522,6 +546,7 @@ describe("MainDesktopAutotypeMvpService", () => {
 
       service.disableAutotype();
 
+      expect(autotype_mvp.cancelPendingInput).toHaveBeenCalled();
       expect(globalShortcut.unregister).toHaveBeenCalled();
       expect(mockLogService.debug).toHaveBeenCalledWith("Autotype disabled.");
     });

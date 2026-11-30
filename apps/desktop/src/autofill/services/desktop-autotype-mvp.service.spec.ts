@@ -7,6 +7,8 @@ import { AccountService } from "@bitwarden/common/auth/abstractions/account.serv
 import { AuthService } from "@bitwarden/common/auth/abstractions/auth.service";
 import { AuthenticationStatus } from "@bitwarden/common/auth/enums/authentication-status";
 import { DeviceType } from "@bitwarden/common/enums";
+import { FeatureFlag } from "@bitwarden/common/enums/feature-flag.enum";
+import { ConfigService } from "@bitwarden/common/platform/abstractions/config/config.service";
 import { PlatformUtilsService } from "@bitwarden/common/platform/abstractions/platform-utils.service";
 import { GlobalStateProvider } from "@bitwarden/common/platform/state";
 import { CipherService } from "@bitwarden/common/vault/abstractions/cipher.service";
@@ -39,6 +41,8 @@ describe("DesktopAutotypeMvpService", () => {
   let activeAccountStatusSubject: BehaviorSubject<AuthenticationStatus>;
   let autotypeDefaultPolicySubject: BehaviorSubject<boolean>;
   let cipherViewsSubject: BehaviorSubject<any[]>;
+  let mvpFlagSubject: BehaviorSubject<boolean>;
+  let gaFlagSubject: BehaviorSubject<boolean>;
 
   beforeEach(() => {
     // Initialize BehaviorSubjects
@@ -50,6 +54,8 @@ describe("DesktopAutotypeMvpService", () => {
     );
     autotypeDefaultPolicySubject = new BehaviorSubject<boolean>(false);
     cipherViewsSubject = new BehaviorSubject<any[]>([]);
+    mvpFlagSubject = new BehaviorSubject(false);
+    gaFlagSubject = new BehaviorSubject(false);
 
     // Mock GlobalState objects
     mockAutotypeEnabledState = {
@@ -140,6 +146,13 @@ describe("DesktopAutotypeMvpService", () => {
         { provide: CipherService, useValue: mockCipherService },
         { provide: GlobalStateProvider, useValue: mockGlobalStateProvider },
         { provide: PlatformUtilsService, useValue: mockPlatformUtilsService },
+        {
+          provide: ConfigService,
+          useValue: {
+            getFeatureFlag$: (flag: FeatureFlag) =>
+              flag === FeatureFlag.WindowsDesktopAutotype ? mvpFlagSubject : gaFlagSubject,
+          },
+        },
         { provide: DesktopAutotypeDefaultSettingPolicy, useValue: mockDesktopAutotypePolicy },
         { provide: LogService, useValue: mockLogService },
       ],
@@ -227,6 +240,41 @@ describe("DesktopAutotypeMvpService", () => {
       await new Promise((resolve) => setTimeout(resolve, 0));
 
       expect(global.ipc.autofill.autotypeMvp.toggle).toHaveBeenCalledWith(false);
+    });
+
+    it("disables the MVP shortcut when the Windows GA setting is shown", async () => {
+      autotypeEnabledSubject.next(true);
+      await service.init();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(global.ipc.autofill.autotypeMvp.toggle).toHaveBeenLastCalledWith(true);
+
+      gaFlagSubject.next(true);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(global.ipc.autofill.autotypeMvp.toggle).toHaveBeenLastCalledWith(false);
+
+      gaFlagSubject.next(false);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(global.ipc.autofill.autotypeMvp.toggle).toHaveBeenLastCalledWith(true);
+    });
+
+    it("does not enable a saved MVP shortcut when Windows starts with GA selected", async () => {
+      autotypeEnabledSubject.next(true);
+      gaFlagSubject.next(true);
+      await service.init();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+
+      expect(global.ipc.autofill.autotypeMvp.toggle).toHaveBeenCalledWith(false);
+      expect(global.ipc.autofill.autotypeMvp.toggle).not.toHaveBeenCalledWith(true);
+    });
+
+    it("keeps the MVP shortcut available on macOS when the Windows GA flag is enabled", async () => {
+      mockPlatformUtilsService.getDevice.mockReturnValue(DeviceType.MacOsDesktop);
+      autotypeEnabledSubject.next(true);
+      gaFlagSubject.next(true);
+      await service.init();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+
+      expect(global.ipc.autofill.autotypeMvp.toggle).toHaveBeenCalledWith(true);
     });
 
     it("should enable autotype when policy is true and user setting is null", async () => {

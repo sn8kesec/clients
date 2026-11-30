@@ -108,10 +108,10 @@ export class AutotypeShortcutComponent {
   private readonly dialogRef = inject<DialogRef<string[]>>(DialogRef, { optional: true });
   private readonly formBuilder = inject(FormBuilder);
   private readonly i18nService = inject(I18nService);
-  private readonly platformUtilsService = inject(PlatformUtilsService);
+  private readonly platformUtilsService = inject(PlatformUtilsService, { optional: true });
 
   // Super is stored on every platform but displayed as Cmd on macOS, matching the settings list.
-  readonly isMac = this.platformUtilsService.getDevice() === DeviceType.MacOsDesktop;
+  readonly isMac = this.platformUtilsService?.getDevice() === DeviceType.MacOsDesktop;
 
   private shortcutArray: string[] = [];
 

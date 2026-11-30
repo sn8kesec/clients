@@ -58,16 +58,17 @@ impl WindowHandleOperations for WindowHandle {
 }
 
 /// Gets the title bar string for the foreground window.
-pub(super) fn get_foreground_window_title() -> Result<String> {
+pub(super) fn get_foreground_window_title() -> Result<(String, isize)> {
     let window_handle = get_foreground_window_handle()?;
 
     let expected_window_title_length =
         get_window_title_length::<WindowHandle, Win32ErrorOperations>(&window_handle)?;
 
-    get_window_title::<WindowHandle, Win32ErrorOperations>(
+    let title = get_window_title::<WindowHandle, Win32ErrorOperations>(
         &window_handle,
         expected_window_title_length,
-    )
+    )?;
+    Ok((title, window_handle.handle.0 as isize))
 }
 
 /// Retrieves the foreground window handle and validates it.
