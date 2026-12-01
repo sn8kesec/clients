@@ -3,7 +3,7 @@ import { ipcRenderer } from "electron";
 import { DesktopAutofillPreload } from "./desktop-autofill.preload";
 import { AutotypeConfig } from "./models/autotype-config";
 import { AutotypeMatchError } from "./models/autotype-errors";
-import { AutotypeVaultData } from "./models/autotype-vault-data";
+import { AutotypeExecuteRequest, AutotypeVaultData } from "./models/autotype-vault-data";
 import { AUTOTYPE_MVP_IPC_CHANNELS, SSH_AGENT_IPC_CHANNELS } from "./models/ipc-channels";
 
 const sshAgent = {
@@ -43,14 +43,16 @@ const autotypeMvp = {
       (
         _event,
         data: {
+          requestId?: string;
           windowTitle: string;
         },
       ) => {
-        const { windowTitle } = data;
+        const { requestId, windowTitle } = data;
 
         fn(windowTitle, (error, vaultData) => {
           if (error) {
             const matchError: AutotypeMatchError = {
+              requestId,
               windowTitle,
               errorMessage: error.message,
             };
@@ -59,7 +61,11 @@ const autotypeMvp = {
           }
 
           if (vaultData !== null) {
-            ipcRenderer.send(AUTOTYPE_MVP_IPC_CHANNELS.EXECUTE, vaultData);
+            const executeRequest: AutotypeExecuteRequest = {
+              ...vaultData,
+              requestId,
+            };
+            ipcRenderer.send(AUTOTYPE_MVP_IPC_CHANNELS.EXECUTE, executeRequest);
           }
         });
       },

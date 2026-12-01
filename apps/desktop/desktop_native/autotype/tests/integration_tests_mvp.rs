@@ -297,6 +297,8 @@ fn test_type_input_success() {
     {
         let window = create_input_window(w!("foo"), capture_input_proc).unwrap();
         window.set_foreground().unwrap();
+        assert_eq!(unsafe { GetForegroundWindow() }, window.handle);
+        assert_eq!(get_foreground_window_title().unwrap(), "foo\0");
 
         type_input(
             &[
@@ -323,4 +325,29 @@ fn test_type_input_success() {
     assert_eq!(input_str, "follow_the_white_rabbit");
 
     thread::sleep(Duration::from_millis(100));
+}
+
+#[serial]
+#[test]
+fn test_type_input_rejects_different_window_with_same_title() {
+    let original = create_input_window(w!("foo"), capture_input_proc).unwrap();
+    let replacement = create_input_window(w!("foo"), capture_input_proc).unwrap();
+
+    original.set_foreground().unwrap();
+    assert_eq!(unsafe { GetForegroundWindow() }, original.handle);
+    assert_eq!(get_foreground_window_title().unwrap(), "foo\0");
+
+    replacement.set_foreground().unwrap();
+    assert_eq!(unsafe { GetForegroundWindow() }, replacement.handle);
+    let input: Vec<u16> = "dummy".encode_utf16().collect();
+    let err = type_input(&input, &[]).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "Autotype cancelled: the focused window changed before typing."
+    );
+
+    replacement.wait_for_input(250);
+    for window in [&original, &replacement] {
+        assert!(window.capture.as_ref().unwrap().get_chars().is_empty());
+    }
 }

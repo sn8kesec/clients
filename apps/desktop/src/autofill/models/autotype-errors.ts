@@ -5,4 +5,5 @@
 export interface AutotypeMatchError {
   windowTitle: string;
   errorMessage: string;
+  requestId?: string;
 }

@@ -25,7 +25,12 @@
     </div>
     <div bitDialogContent>
       <p>
-        {{ "editAutotypeKeyboardModifiersDescription" | i18n }}
+        {{
+          (isMac
+            ? "editAutotypeKeyboardModifiersDescriptionMac"
+            : "editAutotypeKeyboardModifiersDescription"
+          ) | i18n
+        }}
       </p>
       <bit-form-field>
         <bit-label>{{ "typeShortcut" | i18n }}</bit-label>

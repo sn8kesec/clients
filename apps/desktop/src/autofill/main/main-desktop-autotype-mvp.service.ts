@@ -1,6 +1,8 @@
 // MVP, delete with PM-41067
 
-import { ipcMain, globalShortcut } from "electron";
+import { randomUUID } from "crypto";
+
+import { globalShortcut, ipcMain, systemPreferences } from "electron";
 
 import { autotype_mvp } from "@bitwarden/desktop-napi";
 import { LogService } from "@bitwarden/logging";
@@ -9,12 +11,23 @@ import { WindowMain } from "../../main/window.main";
 import { stringIsNotUndefinedNullAndEmpty } from "../../utils";
 import { AutotypeConfig } from "../models/autotype-config";
 import { AutotypeMatchError } from "../models/autotype-errors";
-import { AutotypeVaultData } from "../models/autotype-vault-data";
+import { AutotypeExecuteRequest, AutotypeVaultData } from "../models/autotype-vault-data";
 import { AUTOTYPE_MVP_IPC_CHANNELS } from "../models/ipc-channels";
 import { AutotypeKeyboardShortcut } from "../models/main-autotype-keyboard-shortcut";
 
+interface PendingAutotypeRequest {
+  requestId: string;
+  windowTitle: string;
+}
+
 export class MainDesktopAutotypeMvpService {
   private autotypeKeyboardShortcut: AutotypeKeyboardShortcut;
+
+  // Single-use pending request created when the autotype keyboard shortcut fires.
+  // Cleared when consumed, on error, or when autotype is disabled/reconfigured so stale
+  // renderer replies cannot execute against a later shortcut or after autotype is disabled.
+  private pendingRequest: PendingAutotypeRequest | null = null;
+  private hasPromptedAccessibility = false;
 
   constructor(
     private logService: LogService,
@@ -46,29 +59,70 @@ export class MainDesktopAutotypeMvpService {
       this.setKeyboardShortcut(newKeyboardShortcut);
     });
 
-    ipcMain.on(AUTOTYPE_MVP_IPC_CHANNELS.EXECUTE, (_event, vaultData: AutotypeVaultData) => {
+    ipcMain.on(AUTOTYPE_MVP_IPC_CHANNELS.EXECUTE, (_event, vaultData: AutotypeExecuteRequest) => {
       if (
+        this.pendingRequest == null ||
+        vaultData?.requestId == null ||
+        vaultData.requestId !== this.pendingRequest.requestId
+      ) {
+        this.logService.error(
+          "Autotype cancelled: no matching pending autotype request for this reply.",
+        );
+        return;
+      }
+
+      this.pendingRequest = null;
+
+      if (
+        typeof vaultData.username === "string" &&
+        typeof vaultData.password === "string" &&
         stringIsNotUndefinedNullAndEmpty(vaultData.username) &&
         stringIsNotUndefinedNullAndEmpty(vaultData.password)
       ) {
-        this.doAutotype(vaultData, this.autotypeKeyboardShortcut.getArrayFormat());
+        if (vaultData.username.includes("\t") || vaultData.password.includes("\t")) {
+          const message =
+            "Autotype cancelled: usernames and passwords cannot contain tab characters.";
+          this.logService.error(message);
+          this.reportAutotypeError(message);
+          return;
+        }
+        // The returned promise never rejects: every failure is caught and reported inside.
+        void this.doAutotype(vaultData, this.autotypeKeyboardShortcut.getArrayFormat());
       }
     });
 
     ipcMain.on(
       AUTOTYPE_MVP_IPC_CHANNELS.EXECUTION_ERROR,
       (_event, matchError: AutotypeMatchError) => {
-        this.logService.debug(
-          AUTOTYPE_MVP_IPC_CHANNELS.EXECUTION_ERROR,
-          "No match for window: " + matchError.windowTitle,
-        );
-        this.logService.error(AUTOTYPE_MVP_IPC_CHANNELS.EXECUTION_ERROR, matchError.errorMessage);
+        if (
+          matchError?.requestId == null ||
+          this.pendingRequest?.requestId === matchError.requestId
+        ) {
+          this.pendingRequest = null;
+        }
+
+        // IPC payloads are untrusted; log only the fields that are actually present.
+        if (matchError == null) {
+          return;
+        }
+
+        if (stringIsNotUndefinedNullAndEmpty(matchError.windowTitle)) {
+          this.logService.debug(
+            AUTOTYPE_MVP_IPC_CHANNELS.EXECUTION_ERROR,
+            "No match for window: " + matchError.windowTitle,
+          );
+        }
+        if (stringIsNotUndefinedNullAndEmpty(matchError.errorMessage)) {
+          this.logService.error(AUTOTYPE_MVP_IPC_CHANNELS.EXECUTION_ERROR, matchError.errorMessage);
+        }
       },
     );
   }
 
-  // Deregister the keyboard shortcut if registered.
+  // Deregister the keyboard shortcut if registered and invalidate any in-flight request.
   disableAutotype() {
+    this.pendingRequest = null;
+    autotype_mvp.cancelPendingInput();
     const formattedKeyboardShortcut = this.autotypeKeyboardShortcut.getElectronFormat();
 
     if (globalShortcut.isRegistered(formattedKeyboardShortcut)) {
@@ -91,6 +145,8 @@ export class MainDesktopAutotypeMvpService {
 
   // Register the current keyboard shortcut if not already registered.
   private enableAutotype() {
+    this.maybePromptMacAccessibility(false);
+
     const formattedKeyboardShortcut = this.autotypeKeyboardShortcut.getElectronFormat();
     if (globalShortcut.isRegistered(formattedKeyboardShortcut)) {
       this.logService.debug(
@@ -103,9 +159,31 @@ export class MainDesktopAutotypeMvpService {
       this.autotypeKeyboardShortcut.getElectronFormat(),
       () => {
         if (this.windowMain.win != null && !this.windowMain.win.isDestroyed()) {
-          const windowTitle = autotype_mvp.getForegroundWindowTitle();
+          let windowTitle: string;
+          try {
+            windowTitle = autotype_mvp.getForegroundWindowTitle();
+          } catch (error) {
+            this.pendingRequest = null;
+            const message = this.formatNativeError(error);
+            this.logService.error(message);
+            this.maybePromptMacAccessibility(true);
+            this.reportAutotypeError(message);
+            return;
+          }
+
+          if (!stringIsNotUndefinedNullAndEmpty(windowTitle)) {
+            this.pendingRequest = null;
+            const message = "Autotype cancelled: could not read the focused window title.";
+            this.logService.error(message);
+            this.reportAutotypeError(message);
+            return;
+          }
+
+          const requestId = randomUUID();
+          this.pendingRequest = { requestId, windowTitle };
 
           this.windowMain.win.webContents.send(AUTOTYPE_MVP_IPC_CHANNELS.LISTEN, {
+            requestId,
             windowTitle,
           });
         } else {
@@ -144,7 +222,7 @@ export class MainDesktopAutotypeMvpService {
     }
   }
 
-  private doAutotype(vaultData: AutotypeVaultData, keyboardShortcut: string[]) {
+  private async doAutotype(vaultData: AutotypeVaultData, keyboardShortcut: string[]) {
     const TAB = "\t";
     const inputPattern = vaultData.username + TAB + vaultData.password;
     const inputArray = new Array<number>(inputPattern.length);
@@ -153,6 +231,48 @@ export class MainDesktopAutotypeMvpService {
       inputArray[i] = inputPattern.charCodeAt(i);
     }
 
-    autotype_mvp.typeInput(inputArray, keyboardShortcut);
+    try {
+      await autotype_mvp.typeInput(inputArray, keyboardShortcut);
+    } catch (error) {
+      const message = this.formatNativeError(error);
+      this.logService.error(message);
+      this.reportAutotypeError(message);
+    }
+  }
+
+  private maybePromptMacAccessibility(forcePrompt: boolean) {
+    if (
+      process.platform !== "darwin" ||
+      typeof systemPreferences?.isTrustedAccessibilityClient !== "function"
+    ) {
+      return;
+    }
+
+    if (systemPreferences.isTrustedAccessibilityClient(false)) {
+      return;
+    }
+
+    if (forcePrompt || !this.hasPromptedAccessibility) {
+      this.hasPromptedAccessibility = true;
+      systemPreferences.isTrustedAccessibilityClient(true);
+    }
+  }
+
+  private formatNativeError(error: unknown): string {
+    if (error instanceof Error && stringIsNotUndefinedNullAndEmpty(error.message)) {
+      return error.message;
+    }
+    return "Autotype cancelled due to an unexpected native error.";
+  }
+
+  private reportAutotypeError(message: string) {
+    if (this.windowMain.win != null && !this.windowMain.win.isDestroyed()) {
+      this.windowMain.win.webContents.send("messagingService", {
+        command: "showToast",
+        type: "error",
+        title: "Autotype",
+        text: message,
+      });
+    }
   }
 }

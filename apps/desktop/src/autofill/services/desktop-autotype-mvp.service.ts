@@ -15,10 +15,9 @@ import {
   takeUntil,
 } from "rxjs";
 
-import { Account, AccountService } from "@bitwarden/common/auth/abstractions/account.service";
+import { AccountService } from "@bitwarden/common/auth/abstractions/account.service";
 import { AuthService } from "@bitwarden/common/auth/abstractions/auth.service";
 import { AuthenticationStatus } from "@bitwarden/common/auth/enums/authentication-status";
-import { BillingAccountProfileStateService } from "@bitwarden/common/billing/abstractions";
 import { AutotypeFeatureFlagState } from "@bitwarden/common/desktop-native/enums/autotype-feature-flag-state.enum";
 import { autotypeFeatureFlagState$ } from "@bitwarden/common/desktop-native/services/autotype-feature-flags";
 import { DeviceType } from "@bitwarden/common/enums";
@@ -70,9 +69,6 @@ export class DesktopAutotypeMvpService implements OnDestroy {
     AUTOTYPE_KEYBOARD_SHORTCUT,
   );
 
-  // if the user's account is Premium
-  private readonly isPremiumAccount$: Observable<boolean>;
-
   // The enabled/disabled state from the user settings menu
   autotypeEnabledUserSetting$: Observable<boolean> = of(false);
 
@@ -84,24 +80,14 @@ export class DesktopAutotypeMvpService implements OnDestroy {
     private accountService: AccountService,
     private authService: AuthService,
     private cipherService: CipherService,
-    private configService: ConfigService,
     private globalStateProvider: GlobalStateProvider,
     private platformUtilsService: PlatformUtilsService,
-    private billingAccountProfileStateService: BillingAccountProfileStateService,
+    private configService: ConfigService,
     private desktopAutotypePolicy: DesktopAutotypeDefaultSettingPolicy,
     private logService: LogService,
   ) {
     this.autotypeEnabledUserSetting$ = this.autotypeEnabledState.state$.pipe(
       map((enabled) => enabled ?? false),
-      distinctUntilChanged(), // Only emit when the boolean result changes
-      takeUntil(this.destroy$),
-    );
-
-    this.isPremiumAccount$ = this.accountService.activeAccount$.pipe(
-      filter((account): account is Account => !!account),
-      switchMap((account) =>
-        this.billingAccountProfileStateService.hasPremiumFromAnySource$(account.id),
-      ),
       distinctUntilChanged(), // Only emit when the boolean result changes
       takeUntil(this.destroy$),
     );
@@ -113,8 +99,13 @@ export class DesktopAutotypeMvpService implements OnDestroy {
   }
 
   async init() {
-    // Currently Autotype is only supported for Windows
-    if (this.platformUtilsService.getDevice() !== DeviceType.WindowsDesktop) {
+    // Autotype is supported for Windows and non-MAS macOS (Mac App Store builds run in
+    // the App Sandbox where Accessibility-based autotype is unavailable).
+    const device = this.platformUtilsService.getDevice();
+    if (
+      device !== DeviceType.WindowsDesktop &&
+      (device !== DeviceType.MacOsDesktop || this.platformUtilsService.isMacAppStore())
+    ) {
       return;
     }
 
@@ -172,25 +163,26 @@ export class DesktopAutotypeMvpService implements OnDestroy {
   }
 
   // Returns an observable that represents whether autotype is enabled for the current user.
+  //
+  // The MVP remains available without Premium or the MVP flag. On Windows, the GA
+  // setting replaces its control, so the MVP shortcut must be disabled in that state.
   private get autotypeFeatureEnabled$(): Observable<boolean> {
+    const mvpAvailable$ =
+      this.platformUtilsService.getDevice() === DeviceType.WindowsDesktop
+        ? autotypeFeatureFlagState$(this.configService).pipe(
+            map((state) => state !== AutotypeFeatureFlagState.Ga),
+          )
+        : of(true);
     return combineLatest([
       // if the user has enabled the setting
       this.autotypeEnabledUserSetting$,
-      // if the feature flag is set
-      autotypeFeatureFlagState$(this.configService).pipe(
-        map((state) => state === AutotypeFeatureFlagState.Mvp),
-      ),
       // if there is an active account with an unlocked vault
       this.authService.activeAccountStatus$,
-      // if the active user's account is Premium
-      this.isPremiumAccount$,
+      mvpAvailable$,
     ]).pipe(
       map(
-        ([settingsEnabled, ffEnabled, authStatus, isPremiumAcct]) =>
-          settingsEnabled &&
-          ffEnabled &&
-          authStatus === AuthenticationStatus.Unlocked &&
-          isPremiumAcct,
+        ([settingsEnabled, authStatus, mvpAvailable]) =>
+          settingsEnabled && authStatus === AuthenticationStatus.Unlocked && mvpAvailable,
       ),
       distinctUntilChanged(), // Only emit when the boolean result changes
       takeUntil(this.destroy$),

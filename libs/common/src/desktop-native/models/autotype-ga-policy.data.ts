@@ -21,6 +21,8 @@ const AUTOTYPE_SHORTCUT_TEXT_MODIFIERS: Record<string, string> = {
   alt: "Alt",
   super: "Super",
   win: "Super",
+  // macOS display name for Super; accepted so the captured value round-trips validation.
+  cmd: "Super",
 };
 
 /*
