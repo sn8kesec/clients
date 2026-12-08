@@ -1,6 +1,6 @@
 // FIXME: Update this file to be type safe and remove this and next line
 // @ts-strict-ignore
-import { combineLatest, firstValueFrom, map, of, shareReplay } from "rxjs";
+import { combineLatest, firstValueFrom, map, of, shareReplay, Subscription } from "rxjs";
 
 // This import has been flagged as unallowed for this class. It may be involved in a circular dependency loop.
 // eslint-disable-next-line no-restricted-imports
@@ -1118,7 +1118,7 @@ export class ApiService implements ApiServiceAbstraction {
     this.middlewares.push(middleware);
   }
 
-  async fetch(request: Request): Promise<Response> {
+  async fetch(request: Request, beforeDispatch?: (request: Request) => void): Promise<Response> {
     if (!request.url.startsWith("https://") && !this.platformUtilsService.isDev()) {
       throw new InsecureUrlNotAllowedError();
     }
@@ -1129,7 +1129,10 @@ export class ApiService implements ApiServiceAbstraction {
     }
     await this.applyPlatformHeaders(request.headers);
 
-    const pipeline = buildFetchPipeline(this.middlewares, (req) => this.nativeFetch(req));
+    const pipeline = buildFetchPipeline(this.middlewares, (req) => {
+      beforeDispatch?.(req);
+      return this.nativeFetch(req);
+    });
     return pipeline(request);
   }
 
@@ -1444,34 +1447,45 @@ export class ApiService implements ApiServiceAbstraction {
     // request and we will attempt to add an access token to the request.
     const userIdMakingRequest = await this.getUserIdMakingRequest(authedOrUserId);
 
-    const scope = typeof apiUrl === "object" ? apiUrl : undefined;
-    const environment$ =
+    const scope = apiUrl != null && typeof apiUrl === "object" ? apiUrl : undefined;
+    const environment$ = (
       userIdMakingRequest != null
         ? this.environmentService.getEnvironment$(userIdMakingRequest)
         : scope == null
           ? this.environmentService.environment$
-          : this.environmentService.globalEnvironment$;
-    const account$ =
-      scope != null && userIdMakingRequest != null ? this.accountService.activeAccount$ : of(null);
-    const requestState$ = combineLatest([environment$, account$]).pipe(
-      shareReplay({ bufferSize: 1, refCount: true }),
-    );
+          : this.environmentService.globalEnvironment$
+    ).pipe(shareReplay({ bufferSize: 1, refCount: true }));
+    const account$ = (
+      scope != null && userIdMakingRequest != null ? this.accountService.activeAccount$ : of(null)
+    ).pipe(shareReplay({ bufferSize: 1, refCount: true }));
+    const requestState$ = combineLatest([environment$, account$]);
     let scopeChanged = false;
-    const scopeWatcher =
-      scope == null
-        ? null
-        : requestState$.subscribe({
-            next: ([environment, account]) => {
+    const scopeWatcher = new Subscription();
+    if (scope != null) {
+      const onScopeError = () => {
+        scopeChanged = true;
+      };
+      scopeWatcher.add(
+        environment$.subscribe({
+          next: (environment) => {
+            scopeChanged ||= environment.getApiUrl() !== scope.expectedApiUrl;
+          },
+          error: onScopeError,
+        }),
+      );
+      if (userIdMakingRequest != null) {
+        scopeWatcher.add(
+          account$.subscribe({
+            next: (account) => {
               scopeChanged ||=
-                environment.getApiUrl() !== scope.expectedApiUrl ||
-                (userIdMakingRequest != null &&
-                  (account?.id !== userIdMakingRequest ||
-                    account.sessionId !== scope.expectedAccountSessionId));
+                account?.id !== userIdMakingRequest ||
+                account?.sessionId !== scope.expectedAccountSessionId;
             },
-            error: () => {
-              scopeChanged = true;
-            },
-          });
+            error: onScopeError,
+          }),
+        );
+      }
+    }
 
     try {
       const [environment] = await firstValueFrom(requestState$);
@@ -1489,6 +1503,8 @@ export class ApiService implements ApiServiceAbstraction {
 
       const fetchResponse = async (): Promise<Response> => {
         requireCurrentScope();
+        // Config lookup can fall back if its current token is unavailable or expired.
+        const useExistingToken = scope != null && userIdMakingRequest != null;
         const request = await this.buildRequest(
           method,
           userIdMakingRequest,
@@ -1496,12 +1512,22 @@ export class ApiService implements ApiServiceAbstraction {
           hasResponse,
           body,
           alterHeaders,
+          useExistingToken,
         );
         requireCurrentScope();
         if (scope != null) {
           request.redirect = "error";
         }
-        const response = await this.fetch(this.httpOperations.createRequest(requestUrl, request));
+        const outgoingRequest = this.httpOperations.createRequest(requestUrl, request);
+        const response =
+          scope == null
+            ? await this.fetch(outgoingRequest)
+            : await this.fetch(outgoingRequest, (requestToSend) => {
+                requireCurrentScope();
+                if (requestToSend.url !== new URL(requestUrl).href) {
+                  throw new Error("The scoped API request destination changed.");
+                }
+              });
         requireCurrentScope();
         return response;
       };
@@ -1512,6 +1538,7 @@ export class ApiService implements ApiServiceAbstraction {
       // response.  This could mean that we attempted to make a request with an expired access token.
       // If so, attempt to refresh the token and try again.
       if (
+        scope == null &&
         hasResponse &&
         userIdMakingRequest != null &&
         response.status === HttpStatusCode.Unauthorized
@@ -1545,11 +1572,14 @@ export class ApiService implements ApiServiceAbstraction {
         const blob = await response.blob();
         return { blob, fileName };
       } else if (!responseIsSuccess && response.status !== HttpStatusCode.NoContent) {
-        const error = await this.handleApiRequestError(response, userIdMakingRequest != null);
+        const error = await this.handleApiRequestError(
+          response,
+          scope == null && userIdMakingRequest != null,
+        );
         return Promise.reject(error);
       }
     } finally {
-      scopeWatcher?.unsubscribe();
+      scopeWatcher.unsubscribe();
     }
   }
 
@@ -1590,12 +1620,14 @@ export class ApiService implements ApiServiceAbstraction {
     hasResponse: boolean,
     body: string,
     alterHeaders?: (headers: Headers) => void,
+    useExistingToken = false,
   ): Promise<RequestInit> {
     const [requestHeaders, requestBody] = await this.buildHeadersAndBody(
       userForAccessToken,
       hasResponse,
       body,
       alterHeaders,
+      useExistingToken,
     );
 
     const requestInit: RequestInit = {
@@ -1614,6 +1646,7 @@ export class ApiService implements ApiServiceAbstraction {
     hasResponse: boolean,
     body: any,
     alterHeaders: (headers: Headers) => void,
+    useExistingToken: boolean,
   ): Promise<[Headers, any]> {
     let requestBody: any = null;
     const headers = new Headers({
@@ -1633,7 +1666,12 @@ export class ApiService implements ApiServiceAbstraction {
       alterHeaders(headers);
     }
     if (userForAccessToken != null) {
-      const authHeader = await this.getActiveBearerToken(userForAccessToken);
+      const authHeader = await (useExistingToken
+        ? this.tokenService.getAccessToken(userForAccessToken)
+        : this.getActiveBearerToken(userForAccessToken));
+      if (useExistingToken && Utils.isNullOrWhitespace(authHeader)) {
+        throw new Error("The scoped API request has no access token.");
+      }
       headers.set("Authorization", "Bearer " + authHeader);
     } else {
       // For unauthenticated requests, we need to tell the server what the device is for flag targeting,

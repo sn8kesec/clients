@@ -256,6 +256,53 @@ describe("ApiService", () => {
       expect(sut.nativeFetch).not.toHaveBeenCalled();
     });
 
+    it("uses the current token without refreshing or logging out on a scoped 401", async () => {
+      const currentUrl = "https://current.example.com";
+      environmentService.getEnvironment$.mockReturnValue(
+        of({ getApiUrl: () => currentUrl } satisfies Partial<Environment> as Environment),
+      );
+      tokenService.getAccessToken.mockResolvedValue("fixture_token");
+      tokenService.tokenNeedsRefresh.mockResolvedValue(true);
+      const fetch = jest
+        .fn<Promise<Response>, [Request]>()
+        .mockResolvedValue({ status: 401, headers: new Headers() } as Response);
+      sut.nativeFetch = fetch;
+
+      await expect(
+        sut.send("GET", "/config", null, testActiveUser, true, { expectedApiUrl: currentUrl }),
+      ).rejects.toMatchObject({ statusCode: 401 });
+
+      expect(fetch).toHaveBeenCalledTimes(1);
+      expect(tokenService.tokenNeedsRefresh).not.toHaveBeenCalled();
+      expect(logoutCallback).not.toHaveBeenCalled();
+    });
+
+    it("rechecks the sign-in after asynchronous request middleware", async () => {
+      const account = { id: testActiveUser, ...mockAccountInfoWith({ sessionId: "initial" }) };
+      const activeAccount = new BehaviorSubject(account);
+      accountService.activeAccount$ = activeAccount;
+      const currentUrl = "https://current.example.com";
+      environmentService.getEnvironment$.mockReturnValue(
+        of({ getApiUrl: () => currentUrl } satisfies Partial<Environment> as Environment),
+      );
+      tokenService.getAccessToken.mockResolvedValue("fixture_token");
+      sut.nativeFetch = jest.fn();
+      sut.addMiddleware(async (request, next) => {
+        await Promise.resolve();
+        activeAccount.next({ ...account, sessionId: "next" });
+        return next(request);
+      });
+
+      await expect(
+        sut.send("GET", "/config", null, testActiveUser, true, {
+          expectedApiUrl: currentUrl,
+          expectedAccountSessionId: account.sessionId,
+        }),
+      ).rejects.toThrow("The API request's environment or sign-in changed.");
+
+      expect(sut.nativeFetch).not.toHaveBeenCalled();
+    });
+
     it("authenticates with non-active user when user is passed in", async () => {
       environmentService.environment$ = of({
         getApiUrl: () => "https://example.com",

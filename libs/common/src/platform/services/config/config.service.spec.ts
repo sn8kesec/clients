@@ -635,6 +635,42 @@ describe("ConfigService", () => {
       result.unsubscribe();
     });
 
+    it("replaces a fallback approval when a newer cached denial arrives after the deadline", async () => {
+      userState.nextState(savedRollout(true));
+      configApiService.get.mockImplementation(() => new Promise(() => {}));
+      const result = observeRollout(userId);
+
+      await jest.advanceTimersByTimeAsync(SLOW_EMISSION_GUARD);
+      expect(result.emissions).toEqual([null, true]);
+
+      userState.nextState(savedRollout(false, tooOld.getTime() + 1));
+      userState.nextState(savedRollout(true));
+
+      expect(result.emissions).toEqual([null, true, false]);
+      result.unsubscribe();
+    });
+
+    it("ignores an older global cache write across two refresh attempts", async () => {
+      const globalConfig = (enabled: boolean, requestStartedAt: number) =>
+        new ServerConfig(
+          new ServerConfigData(response(enabled)),
+          activeApiUrl,
+          undefined,
+          requestStartedAt,
+        );
+      globalState.nextState({ [activeApiUrl]: globalConfig(false, tooOld.getTime() + 1) });
+      configApiService.get.mockImplementation(() => new Promise(() => {}));
+      const result = observeRollout(userId);
+
+      await jest.advanceTimersByTimeAsync(SLOW_EMISSION_GUARD);
+      expect(result.emissions).toEqual([null, false]);
+      globalState.nextState({ [activeApiUrl]: globalConfig(true, tooOld.getTime()) });
+      await jest.advanceTimersByTimeAsync(RETRIEVAL_INTERVAL);
+
+      expect(result.emissions).toEqual([null, false, null, false]);
+      result.unsubscribe();
+    });
+
     it("does not revive a cached approval after a live denial and later timeout", async () => {
       userState.nextState(savedRollout(true));
       configApiService.get
@@ -735,6 +771,33 @@ describe("ConfigService", () => {
         second.unsubscribe();
       },
     );
+
+    it("does not emit the legacy fallback when a request fails after switching accounts", async () => {
+      userState.nextState(savedRollout(true));
+      stateProvider.singleUser
+        .getFake(otherUserId, USER_SERVER_CONFIG)
+        .nextState(savedRollout(false));
+
+      let rejectPrevious: (error: Error) => void;
+      configApiService.get.mockImplementation((id) =>
+        id === userId
+          ? new Promise((_, reject) => (rejectPrevious = reject))
+          : new Promise(() => {}),
+      );
+
+      const legacy = subscribeTo(
+        sut.serverConfig$.pipe(map((config) => config?.featureStates[rollout])),
+      );
+      await jest.advanceTimersByTimeAsync(0);
+      await accountService.switchAccount(otherUserId);
+      rejectPrevious(new Error("Previous request lost its scope"));
+      await jest.advanceTimersByTimeAsync(0);
+      expect(legacy.emissions).toEqual([]);
+
+      await jest.advanceTimersByTimeAsync(SLOW_EMISSION_GUARD);
+      expect(legacy.emissions).toEqual([false]);
+      legacy.unsubscribe();
+    });
 
     it("rejects account config written across logout when the next sign-in is offline", async () => {
       const authStatus = new BehaviorSubject(AuthenticationStatus.Unlocked);
