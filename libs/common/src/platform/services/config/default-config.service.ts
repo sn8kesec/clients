@@ -1,16 +1,24 @@
 import {
+  catchError,
   combineLatest,
+  defer,
   distinctUntilChanged,
+  filter,
   firstValueFrom,
   map,
+  merge,
   mergeWith,
   NEVER,
   Observable,
   of,
   ReplaySubject,
   share,
+  shareReplay,
+  startWith,
   Subject,
   switchMap,
+  take,
+  takeUntil,
   tap,
   timer,
 } from "rxjs";
@@ -28,7 +36,7 @@ import {
 } from "../../../enums/feature-flag.enum";
 import { UserId } from "../../../types/guid";
 import { ConfigApiServiceAbstraction } from "../../abstractions/config/config-api.service.abstraction";
-import { ConfigService } from "../../abstractions/config/config.service";
+import { ConfigService, FeatureFlagValues } from "../../abstractions/config/config.service";
 import { ServerConfig } from "../../abstractions/config/server-config";
 import { Environment, EnvironmentService, Region } from "../../abstractions/environment.service";
 import { LogService } from "../../abstractions/log.service";
@@ -91,6 +99,11 @@ export class DefaultConfigService implements ConfigService {
   serverSettings$: Observable<ServerSettings>;
 
   cloudRegion$: Observable<Region>;
+
+  private readonly activeUserRollout$: Observable<{
+    userId: UserId;
+    config: ServerConfig;
+  } | null>;
 
   private featureFlagOverrides$: Observable<Partial<
     Record<FeatureFlag, AllowedFeatureFlagTypes>
@@ -185,6 +198,41 @@ export class DefaultConfigService implements ConfigService {
     );
 
     this.featureFlagOverrides$ = this.stateProvider.getGlobal(GLOBAL_FEATURE_FLAG_OVERRIDES).state$;
+
+    this.activeUserRollout$ = this.stateProvider.activeUserId$.pipe(
+      distinctUntilChanged(),
+      switchMap((userId) => {
+        if (userId == null) {
+          return of(null);
+        }
+        return defer(() => this.authService.authStatusFor$(userId)).pipe(
+          map((status) => status === AuthenticationStatus.Unlocked),
+          distinctUntilChanged(),
+          switchMap((unlocked) =>
+            unlocked
+              ? this.environmentService.getEnvironment$(userId).pipe(
+                  distinctUntilChanged(environmentComparer),
+                  switchMap((environment) =>
+                    timer(RETRIEVAL_INTERVAL, RETRIEVAL_INTERVAL).pipe(
+                      startWith(0),
+                      switchMap(() =>
+                        this.readRolloutConfig$(userId, environment.getApiUrl()).pipe(
+                          map((config) => (config == null ? null : { userId, config })),
+                          startWith(null),
+                        ),
+                      ),
+                    ),
+                  ),
+                )
+              : of(null),
+          ),
+          // A failure for one account must not stop observation of later accounts.
+          catchError(() => of(null)),
+          startWith(null),
+        );
+      }),
+      shareReplay({ bufferSize: 1, refCount: true }),
+    );
   }
 
   getFeatureFlag$<Flag extends FeatureFlag>(key: Flag) {
@@ -192,6 +240,57 @@ export class DefaultConfigService implements ConfigService {
       map(([serverConfig, overrides]) => this.resolveFlag(serverConfig, overrides, key)),
       // Config refreshes re-emit unchanged flags; consumers would restart their work each time.
       distinctUntilChanged(),
+    );
+  }
+
+  getActiveUserFeatureFlags$<Flag extends FeatureFlag>(keys: readonly Flag[], userId: UserId) {
+    if (userId == null) {
+      return of(null);
+    }
+    return combineLatest([this.activeUserRollout$, this.featureFlagOverrides$]).pipe(
+      map(([result, overrides]) => {
+        if (result?.userId !== userId) {
+          return null;
+        }
+        return Object.fromEntries(
+          keys.map((key) => [key, this.resolveFlag(result.config, overrides, key)]),
+        ) as FeatureFlagValues<Flag>;
+      }),
+      distinctUntilChanged(
+        (previous, current) =>
+          previous === current ||
+          (previous != null &&
+            current != null &&
+            keys.every((key) => previous[key] === current[key])),
+      ),
+    );
+  }
+
+  private readRolloutConfig$(userId: UserId, apiUrl: string): Observable<ServerConfig | null> {
+    // Use this request's response as the decision. Cache writes from another request may still be
+    // pending after an account switch, so the cache is read only once for this attempt's fallback.
+    const response$ = defer(() => this.configApiService.get(userId)).pipe(
+      map((response) => new ServerConfig(new ServerConfigData(response))),
+      catchError(() => of(null)),
+      shareReplay({ bufferSize: 1, refCount: true }),
+    );
+    const success$ = response$.pipe(filter((config) => config != null));
+    const fallback$ = this.userConfigFor$(userId).pipe(
+      take(1),
+      switchMap((config) =>
+        config == null ? this.globalConfigFor$(apiUrl).pipe(take(1)) : of(config),
+      ),
+    );
+    return merge(
+      combineLatest([
+        fallback$,
+        merge(timer(SLOW_EMISSION_GUARD), response$.pipe(filter((config) => config == null))),
+      ]).pipe(
+        take(1),
+        takeUntil(success$),
+        map(([config]) => config),
+      ),
+      success$,
     );
   }
 

@@ -4,12 +4,13 @@
  */
 
 import { matches, mock } from "jest-mock-extended";
-import { BehaviorSubject, Subject, bufferCount, firstValueFrom, of } from "rxjs";
+import { BehaviorSubject, Subject, bufferCount, firstValueFrom, map, of } from "rxjs";
 
 import {
   FakeGlobalState,
   FakeSingleUserState,
   FakeStateProvider,
+  mockAccountInfoWith,
   mockAccountServiceWith,
 } from "../../../../spec";
 import { Matrix } from "../../../../spec/matrix";
@@ -401,6 +402,224 @@ describe("ConfigService", () => {
         expect(actual).toEqual(expected);
         spy.unsubscribe();
       });
+    });
+  });
+
+  describe("getActiveUserFeatureFlags$", () => {
+    const otherUserId = "other-user" as UserId;
+    const rollout = FeatureFlag.WindowsDesktopAutotype;
+    let sut: DefaultConfigService;
+
+    function response(enabled: boolean) {
+      return serverConfigResponseFactory(undefined, undefined, { [rollout]: enabled });
+    }
+
+    function savedRollout(enabled: boolean) {
+      const config = new ServerConfig(new ServerConfigData(response(enabled)));
+      config.utcDate = tooOld;
+      return config;
+    }
+
+    function observeRollout(id: UserId) {
+      return subscribeTo(
+        sut
+          .getActiveUserFeatureFlags$([rollout], id)
+          .pipe(map((flags) => flags?.[rollout] ?? null)),
+      );
+    }
+
+    beforeEach(async () => {
+      jest.useFakeTimers();
+      await accountService.addAccount(otherUserId, mockAccountInfoWith({ name: "Other" }));
+      await accountService.switchAccount(userId);
+      environmentService.globalEnvironment$ = of(environmentFactory(activeApiUrl));
+      environmentService.getEnvironment$.mockImplementation((id) =>
+        of(environmentFactory(id === otherUserId ? apiUrl(1) : activeApiUrl)),
+      );
+      sut = new DefaultConfigService(
+        configApiService,
+        environmentService,
+        logService,
+        stateProvider,
+        authService,
+        sdkService,
+      );
+    });
+
+    afterEach(async () => {
+      await accountService.switchAccount(userId);
+      jest.useRealTimers();
+    });
+
+    it("waits for a prompt server denial even with a cached approval and shares the request", async () => {
+      userState.nextState(savedRollout(true));
+      configApiService.get.mockImplementation(
+        () =>
+          new Promise((resolve) =>
+            setTimeout(() => resolve(response(false)), SLOW_EMISSION_GUARD - 1),
+          ),
+      );
+      const rolloutValue = observeRollout(userId);
+      const otherSubscriber = observeRollout(userId);
+
+      expect(rolloutValue.emissions).toEqual([null]);
+      expect(configApiService.get).toHaveBeenCalledTimes(1);
+
+      await jest.advanceTimersByTimeAsync(SLOW_EMISSION_GUARD);
+      expect(rolloutValue.emissions).toEqual([null, false]);
+      expect(otherSubscriber.emissions).toEqual([null, false]);
+      expect(sdkService.setFlags).not.toHaveBeenCalled();
+      rolloutValue.unsubscribe();
+      otherSubscriber.unsubscribe();
+    });
+
+    it.each(["slow", "failed"])(
+      "uses only the request's cache snapshot after a %s response",
+      async (refresh) => {
+        userState.nextState(savedRollout(false));
+        if (refresh === "failed") {
+          configApiService.get.mockRejectedValue(new Error("offline"));
+        } else {
+          configApiService.get.mockImplementation(
+            () =>
+              new Promise((resolve) =>
+                setTimeout(() => resolve(response(true)), SLOW_EMISSION_GUARD + 1),
+              ),
+          );
+        }
+        const value = observeRollout(userId);
+
+        // A late cache write should not change the fallback captured for this request.
+        userState.nextState(savedRollout(true));
+        if (refresh === "slow") {
+          await jest.advanceTimersByTimeAsync(SLOW_EMISSION_GUARD - 1);
+          expect(value.emissions).toEqual([null]);
+        }
+        await jest.advanceTimersByTimeAsync(1);
+        expect(value.emissions).toEqual([null, false]);
+
+        if (refresh === "slow") {
+          await jest.advanceTimersByTimeAsync(1);
+          expect(value.emissions).toEqual([null, false, true]);
+        }
+        value.unsubscribe();
+      },
+    );
+
+    it("ignores an earlier activation's response and late cache write after switching away and back", async () => {
+      userState.nextState(savedRollout(true));
+      configApiService.get
+        .mockImplementationOnce(
+          () =>
+            new Promise((resolve) =>
+              setTimeout(() => resolve(response(true)), SLOW_EMISSION_GUARD),
+            ),
+        )
+        .mockResolvedValueOnce(response(true))
+        .mockResolvedValueOnce(response(false));
+      const first = observeRollout(userId);
+      const other = observeRollout(otherUserId);
+
+      await accountService.switchAccount(otherUserId);
+      await jest.advanceTimersByTimeAsync(0);
+      expect(first.emissions).toEqual([null]);
+      expect(other.emissions).toEqual([null, true]);
+
+      await accountService.switchAccount(userId);
+      userState.nextState(savedRollout(true));
+      await jest.advanceTimersByTimeAsync(SLOW_EMISSION_GUARD);
+
+      expect(first.emissions).toEqual([null, false]);
+      expect(other.emissions).toEqual([null, true, null]);
+      first.unsubscribe();
+      other.unsubscribe();
+    });
+
+    it.each(["prompt", "slow"])(
+      "resolves a %s rollout refresh despite a stalled legacy write",
+      async (refresh) => {
+        userState.nextState(savedRollout(true));
+        configApiService.get
+          .mockResolvedValueOnce(response(true))
+          .mockImplementationOnce(
+            () =>
+              new Promise((resolve) =>
+                setTimeout(
+                  () => resolve(response(false)),
+                  refresh === "prompt" ? 1 : SLOW_EMISSION_GUARD + 1,
+                ),
+              ),
+          );
+        let finishLegacyWrite: () => void;
+        sdkService.setFlags.mockReturnValue(
+          new Promise<void>((resolve) => (finishLegacyWrite = resolve)),
+        );
+        const legacy = subscribeTo(sut.serverConfig$);
+        await jest.advanceTimersByTimeAsync(0);
+        expect(sdkService.setFlags).toHaveBeenCalledTimes(1);
+        expect(legacy.emissions).toEqual([]);
+
+        const scoped = observeRollout(userId);
+        await jest.advanceTimersByTimeAsync(SLOW_EMISSION_GUARD);
+        const atDeadline = refresh === "prompt" ? [null, false] : [null, true];
+        expect(scoped.emissions).toEqual(atDeadline);
+
+        await jest.advanceTimersByTimeAsync(1);
+        finishLegacyWrite();
+        await jest.advanceTimersByTimeAsync(0);
+        expect(scoped.emissions).toEqual(
+          refresh === "prompt" ? [null, false] : [null, true, false],
+        );
+        scoped.unsubscribe();
+        legacy.unsubscribe();
+        await jest.advanceTimersByTimeAsync(1000);
+      },
+    );
+
+    it("retires the previous fallback when the next refresh window starts", async () => {
+      userState.nextState(savedRollout(true));
+      configApiService.get
+        .mockImplementationOnce(() => new Promise(() => {}))
+        .mockResolvedValueOnce(response(false));
+      const first = observeRollout(userId);
+
+      await jest.advanceTimersByTimeAsync(SLOW_EMISSION_GUARD);
+      expect(first.emissions).toEqual([null, true]);
+
+      await jest.advanceTimersByTimeAsync(RETRIEVAL_INTERVAL - SLOW_EMISSION_GUARD);
+      const second = observeRollout(userId);
+      await jest.advanceTimersByTimeAsync(0);
+
+      expect(first.emissions).toEqual([null, true, null, false]);
+      expect(second.emissions.at(-1)).toBe(false);
+      expect(second.emissions).not.toContain(true);
+      expect(configApiService.get).toHaveBeenCalledTimes(2);
+      first.unsubscribe();
+      second.unsubscribe();
+    });
+
+    it("emits related flags atomically and clears them when the vault locks", async () => {
+      const ga = FeatureFlag.WindowsDesktopAutotypeGA;
+      const status = new BehaviorSubject(AuthenticationStatus.Unlocked);
+      const lockedStatusService = new DefaultConfigService(
+        configApiService,
+        environmentService,
+        logService,
+        stateProvider,
+        mock<AuthService>({ authStatusFor$: () => status }),
+        sdkService,
+      );
+      configApiService.get.mockResolvedValue(
+        serverConfigResponseFactory(undefined, undefined, { [rollout]: true, [ga]: true }),
+      );
+      const flags = subscribeTo(
+        lockedStatusService.getActiveUserFeatureFlags$([rollout, ga], userId),
+      );
+      await jest.advanceTimersByTimeAsync(0);
+      status.next(AuthenticationStatus.Locked);
+
+      expect(flags.emissions).toEqual([null, { [rollout]: true, [ga]: true }, null]);
+      flags.unsubscribe();
     });
   });
 
