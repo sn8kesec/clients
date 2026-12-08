@@ -45,12 +45,16 @@ export function formatAutotypeShortcut(keys: readonly string[], isMac = false): 
   return keys.map((key) => names[key] ?? key).join(" + ");
 }
 
-function shortcutLetter(event: KeyboardEvent): string | null {
-  return /^[a-z]$/i.test(event.key) ? event.key.toUpperCase() : null;
+function shortcutLetter(event: KeyboardEvent, isMac: boolean): string | null {
+  if (/^[a-z]$/i.test(event.key)) {
+    return event.key.toUpperCase();
+  }
+  // Option can produce a symbol or a dead key on macOS.
+  return isMac && event.altKey ? (/^Key([A-Z])$/.exec(event.code)?.[1] ?? null) : null;
 }
 
 /** One or two of Ctrl, Alt, or Win, plus a letter. The command key is stored as Super. */
-export function captureAutotypeShortcut(event: KeyboardEvent): string[] | null {
+export function captureAutotypeShortcut(event: KeyboardEvent, isMac = false): string[] | null {
   const hasCtrl = event.ctrlKey;
   const hasAlt = event.altKey;
   const hasShift = event.shiftKey;
@@ -64,7 +68,7 @@ export function captureAutotypeShortcut(event: KeyboardEvent): string[] | null {
     return null;
   }
 
-  const letter = shortcutLetter(event);
+  const letter = shortcutLetter(event, isMac);
   if (letter == null) {
     return null;
   }
@@ -166,7 +170,7 @@ export class AutotypeShortcutComponent {
       return;
     }
 
-    const keys = captureAutotypeShortcut(event);
+    const keys = captureAutotypeShortcut(event, this.isMac);
 
     if (keys != null) {
       this.shortcutArray = keys;

@@ -95,7 +95,7 @@ describe("DesktopAutotypeMvpService", () => {
 
     // Mock AuthService
     mockAuthService = {
-      activeAccountStatus$: activeAccountStatusSubject.asObservable(),
+      authStatusFor$: jest.fn(() => activeAccountStatusSubject.asObservable()),
     } as any;
 
     // Mock CipherService
@@ -218,6 +218,29 @@ describe("DesktopAutotypeMvpService", () => {
       expect(global.ipc.autofill.autotypeMvp.toggle).not.toHaveBeenCalledWith(false);
     });
 
+    it("invalidates in-flight credentials when switching between unlocked accounts", async () => {
+      autotypeEnabledSubject.next(true);
+      cipherViewsSubject.next([
+        {
+          login: { username: "user", password: "pass", uris: [{ uri: "apptitle://login" }] },
+        },
+      ]);
+      await service.init();
+
+      const listen = jest.mocked(global.ipc.autofill.autotypeMvp.listenRequest);
+      const callback = jest.fn();
+      const request = listen.mock.calls[0][0]("Login", callback);
+      activeAccountSubject.next({ id: "another-user" });
+      await request;
+
+      expect(callback).toHaveBeenCalledWith(
+        Error("The active vault changed during autotype."),
+        null,
+      );
+      expect(global.ipc.autofill.autotypeMvp.toggle).toHaveBeenNthCalledWith(2, false);
+      expect(global.ipc.autofill.autotypeMvp.toggle).toHaveBeenNthCalledWith(3, true);
+    });
+
     it("should toggle autotype off when the vault is locked", async () => {
       autotypeEnabledSubject.next(true);
       activeAccountStatusSubject.next(AuthenticationStatus.Locked);
@@ -330,6 +353,20 @@ describe("DesktopAutotypeMvpService", () => {
       expect(result).toHaveLength(0);
     });
 
+    it("ignores archived entries and blank title matches", async () => {
+      cipherViewsSubject.next([
+        {
+          login: { username: "user", password: "pass", uris: [{ uri: "apptitle://login" }] },
+          archivedDate: new Date(),
+        },
+        {
+          login: { username: "user", password: "pass", uris: [{ uri: "apptitle://" }] },
+        },
+      ]);
+
+      expect(await service.matchCiphersToWindowTitle("Login")).toEqual([]);
+    });
+
     it("should filter out ciphers without username or password", async () => {
       const mockCiphers = [
         {
@@ -391,6 +428,18 @@ describe("getAutotypeVaultData", () => {
     expect(error).toBeNull();
     expect(vaultData?.username).toEqual("foo");
     expect(vaultData?.password).toEqual("bar");
+  });
+
+  it("refuses a login with a password reprompt", () => {
+    const cipherView = new CipherView();
+    cipherView.login.username = "user";
+    cipherView.login.password = "pass";
+    cipherView.reprompt = 1;
+
+    expect(getAutotypeVaultData(cipherView)).toEqual([
+      Error("The matching vault item requires a password reprompt."),
+      null,
+    ]);
   });
 
   it("should return error when firstCipher is undefined", () => {

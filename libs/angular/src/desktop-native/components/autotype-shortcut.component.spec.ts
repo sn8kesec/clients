@@ -122,6 +122,16 @@ describe("AutotypeShortcutComponent on macOS", () => {
     expect(emitted).toEqual([["Super", "K"]]);
   });
 
+  it("captures Option keys that produce symbols or dead keys", () => {
+    fixture.detectChanges();
+
+    field.onShortcutKeydown(keydown({ key: "∫", code: "KeyB", ctrlKey: true, altKey: true }));
+    expect(field.setShortcutForm.controls.shortcut.value).toBe("Ctrl + Alt + B");
+
+    field.onShortcutKeydown(keydown({ key: "Dead", code: "KeyE", altKey: true }));
+    expect(field.setShortcutForm.controls.shortcut.value).toBe("Alt + E");
+  });
+
   it("uses the macOS modifier description in the dialog", () => {
     fixture.componentRef.setInput("inline", false);
     fixture.detectChanges();
