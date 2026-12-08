@@ -287,8 +287,8 @@ export class DefaultConfigService implements ConfigService {
         merge(timer(SLOW_EMISSION_GUARD), response$.pipe(filter((config) => config == null))),
       ]).pipe(
         take(1),
-        takeUntil(success$),
         map(([config]) => config),
+        takeUntil(success$),
       ),
       success$,
     );
