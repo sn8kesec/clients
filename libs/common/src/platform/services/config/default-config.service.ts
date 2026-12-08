@@ -100,6 +100,8 @@ export class DefaultConfigService implements ConfigService {
 
   cloudRegion$: Observable<Region>;
 
+  // Legacy writes may lag behind the last response this lookup observed.
+  private readonly lastRolloutConfig = new Map<UserId, Map<ApiUrl, ServerConfig>>();
   private readonly activeUserRollout$: Observable<{
     userId: UserId;
     config: ServerConfig;
@@ -206,6 +208,11 @@ export class DefaultConfigService implements ConfigService {
           return of(null);
         }
         return defer(() => this.authService.authStatusFor$(userId)).pipe(
+          tap((status) => {
+            if (status === AuthenticationStatus.LoggedOut) {
+              this.lastRolloutConfig.delete(userId);
+            }
+          }),
           map((status) => status === AuthenticationStatus.Unlocked),
           distinctUntilChanged(),
           switchMap((unlocked) =>
@@ -267,20 +274,31 @@ export class DefaultConfigService implements ConfigService {
   }
 
   private readRolloutConfig$(userId: UserId, apiUrl: string): Observable<ServerConfig | null> {
-    // Use this request's response as the decision. Cache writes from another request may still be
-    // pending after an account switch, so the cache is read only once for this attempt's fallback.
     const response$ = defer(() => this.configApiService.get(userId)).pipe(
       map((response) => new ServerConfig(new ServerConfigData(response))),
+      tap((config) => {
+        const configs = this.lastRolloutConfig.get(userId) ?? new Map<ApiUrl, ServerConfig>();
+        configs.set(apiUrl, config);
+        this.lastRolloutConfig.set(userId, configs);
+      }),
       catchError(() => of(null)),
       shareReplay({ bufferSize: 1, refCount: true }),
     );
     const success$ = response$.pipe(filter((config) => config != null));
-    const fallback$ = this.userConfigFor$(userId).pipe(
-      take(1),
-      switchMap((config) =>
-        config == null ? this.globalConfigFor$(apiUrl).pipe(take(1)) : of(config),
-      ),
-    );
+    const previous = this.lastRolloutConfig.get(userId)?.get(apiUrl);
+    // A verified response outranks the legacy cache, which can still be writing older data.
+    const fallback$ =
+      previous != null
+        ? of(previous)
+        : defer(() => this.userConfigFor$(userId)).pipe(
+            take(1),
+            switchMap((config) =>
+              config?.environment?.api === apiUrl
+                ? of(config)
+                : this.globalConfigFor$(apiUrl).pipe(take(1)),
+            ),
+            catchError(() => of(null)),
+          );
     return merge(
       combineLatest([
         fallback$,

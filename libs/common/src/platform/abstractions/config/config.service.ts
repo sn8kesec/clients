@@ -38,8 +38,8 @@ export abstract class ConfigService {
 
   /**
    * Observes a set of flags from one live response for the given unlocked active user.
-   * Uses same-account or same-server cached config as a fallback after the refresh window
-   * or a fetch failure. Emits null while the decision is unavailable.
+   * After the refresh window or a fetch failure, uses the last live config for the account
+   * and API URL or cached config for that API URL. Emits null while the decision is unavailable.
    */
   abstract getActiveUserFeatureFlags$<Flag extends FeatureFlag>(
     keys: readonly Flag[],

@@ -4,7 +4,7 @@
  */
 
 import { matches, mock } from "jest-mock-extended";
-import { BehaviorSubject, Subject, bufferCount, firstValueFrom, map, of } from "rxjs";
+import { BehaviorSubject, Subject, bufferCount, firstValueFrom, map, of, throwError } from "rxjs";
 
 import {
   FakeGlobalState,
@@ -409,6 +409,7 @@ describe("ConfigService", () => {
     const otherUserId = "other-user" as UserId;
     const rollout = FeatureFlag.WindowsDesktopAutotype;
     let sut: DefaultConfigService;
+    let activeEnvironment: BehaviorSubject<Environment>;
 
     function response(enabled: boolean) {
       return serverConfigResponseFactory(undefined, undefined, { [rollout]: enabled });
@@ -417,6 +418,7 @@ describe("ConfigService", () => {
     function savedRollout(enabled: boolean) {
       const config = new ServerConfig(new ServerConfigData(response(enabled)));
       config.utcDate = tooOld;
+      config.environment.api = activeApiUrl;
       return config;
     }
 
@@ -433,8 +435,9 @@ describe("ConfigService", () => {
       await accountService.addAccount(otherUserId, mockAccountInfoWith({ name: "Other" }));
       await accountService.switchAccount(userId);
       environmentService.globalEnvironment$ = of(environmentFactory(activeApiUrl));
+      activeEnvironment = new BehaviorSubject(environmentFactory(activeApiUrl));
       environmentService.getEnvironment$.mockImplementation((id) =>
-        of(environmentFactory(id === otherUserId ? apiUrl(1) : activeApiUrl)),
+        id === otherUserId ? of(environmentFactory(apiUrl(1))) : activeEnvironment,
       );
       sut = new DefaultConfigService(
         configApiService,
@@ -596,6 +599,46 @@ describe("ConfigService", () => {
       expect(configApiService.get).toHaveBeenCalledTimes(2);
       first.unsubscribe();
       second.unsubscribe();
+    });
+
+    it("does not revive a cached approval after a live denial and later timeout", async () => {
+      userState.nextState(savedRollout(true));
+      configApiService.get
+        .mockResolvedValueOnce(response(false))
+        .mockImplementationOnce(() => new Promise(() => {}));
+
+      const result = observeRollout(userId);
+      await jest.advanceTimersByTimeAsync(0);
+      expect(result.emissions).toEqual([null, false]);
+
+      await jest.advanceTimersByTimeAsync(RETRIEVAL_INTERVAL + SLOW_EMISSION_GUARD);
+
+      expect(result.emissions).toEqual([null, false, null, false]);
+      result.unsubscribe();
+    });
+
+    it("still observes live flags when reading the fallback cache fails", async () => {
+      userState.state$ = throwError(() => new Error("cache unavailable"));
+      configApiService.get.mockResolvedValue(response(false));
+      const result = observeRollout(userId);
+
+      await jest.advanceTimersByTimeAsync(0);
+      expect(result.emissions).toEqual([null, false]);
+      result.unsubscribe();
+    });
+
+    it("discards the previous server's account cache when the API URL changes", async () => {
+      userState.nextState(savedRollout(true));
+      configApiService.get.mockRejectedValue(new Error("offline"));
+      const result = observeRollout(userId);
+      await jest.advanceTimersByTimeAsync(0);
+      expect(result.emissions).toEqual([null, true]);
+
+      globalState.nextState({ [apiUrl(1)]: savedRollout(false) });
+      activeEnvironment.next(environmentFactory(apiUrl(1)));
+      await jest.advanceTimersByTimeAsync(0);
+      expect(result.emissions).toEqual([null, true, null, false]);
+      result.unsubscribe();
     });
 
     it("emits related flags atomically and clears them when the vault locks", async () => {
