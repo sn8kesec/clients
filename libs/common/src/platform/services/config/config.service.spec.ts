@@ -796,9 +796,12 @@ describe("ConfigService", () => {
 
     it("does not emit the legacy fallback when a request fails after switching accounts", async () => {
       userState.nextState(savedRollout(true));
-      stateProvider.singleUser
-        .getFake(otherUserId, USER_SERVER_CONFIG)
-        .nextState(savedRollout(false));
+      stateProvider.singleUser.getFake(otherUserId, USER_SERVER_CONFIG).nextState(
+        Object.assign(savedRollout(false), {
+          requestApiUrl: apiUrl(1),
+          requestAccountSessionId: undefined,
+        }),
+      );
 
       let rejectPrevious: (error: Error) => void;
       configApiService.get.mockImplementation((id) =>
@@ -818,6 +821,20 @@ describe("ConfigService", () => {
 
       await jest.advanceTimersByTimeAsync(SLOW_EMISSION_GUARD);
       expect(legacy.emissions).toEqual([false]);
+      legacy.unsubscribe();
+    });
+
+    it("ignores fresh legacy account config tagged with a different sign-in", async () => {
+      userState.nextState(
+        new ServerConfig(new ServerConfigData(response(true)), activeApiUrl, "prior-sign-in"),
+      );
+      configApiService.get.mockRejectedValue(new Error("offline"));
+      const legacy = subscribeTo(
+        sut.serverConfig$.pipe(map((config) => config?.featureStates[rollout] ?? null)),
+      );
+      await jest.advanceTimersByTimeAsync(0);
+
+      expect(legacy.emissions).toEqual([null]);
       legacy.unsubscribe();
     });
 

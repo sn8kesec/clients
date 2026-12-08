@@ -186,6 +186,24 @@ describe("TokenService", () => {
     });
 
     describe("setAccessToken", () => {
+      it("keeps the existing token when the sign-in changes before storage", async () => {
+        const disk = singleUserStateProvider.getFake(userIdFromAccessToken, ACCESS_TOKEN_DISK);
+        const guard = jest.fn((): void => {
+          throw new Error("Sign-in changed");
+        });
+        guard.mockImplementationOnce(() => undefined);
+
+        await expect(
+          tokenService.setAccessToken(
+            accessTokenJwt,
+            VaultTimeoutAction.Lock,
+            VaultTimeoutStringType.Never,
+            guard,
+          ),
+        ).rejects.toThrow("Sign-in changed");
+        expect(disk.nextMock).not.toHaveBeenCalled();
+      });
+
       it("throws an error when the access token is null", async () => {
         // Act
         const result = tokenService.setAccessToken(
@@ -2482,6 +2500,38 @@ describe("TokenService", () => {
   });
 
   describe("setTokens", () => {
+    it("checks a queued refresh before allowing it to replace tokens", async () => {
+      let finishFirstWrite: () => void;
+      let firstWriteStarted: () => void;
+      const started = new Promise<void>((resolve) => (firstWriteStarted = resolve));
+      const firstWrite = new Promise<void>((resolve) => (finishFirstWrite = resolve));
+      const setAccessToken = jest.fn().mockImplementationOnce(async () => {
+        firstWriteStarted();
+        await firstWrite;
+        return accessTokenJwt;
+      });
+      (tokenService as any)._setAccessToken = setAccessToken;
+
+      const first = tokenService.setTokens(accessTokenJwt, VaultTimeoutAction.Lock, 30);
+      await started;
+      const refresh = tokenService.setTokens(
+        accessTokenJwt,
+        VaultTimeoutAction.Lock,
+        30,
+        undefined,
+        undefined,
+        () => {
+          throw new Error("Sign-in changed");
+        },
+      );
+      const rejected = expect(refresh).rejects.toThrow("Sign-in changed");
+      finishFirstWrite();
+
+      await first;
+      await rejected;
+      expect(setAccessToken).toHaveBeenCalledTimes(1);
+    });
+
     it("calls to set all tokens after deriving user id from the access token when called with valid params", async () => {
       // Arrange
       const refreshToken = "refreshToken";
@@ -2716,7 +2766,7 @@ describe("TokenService", () => {
       // Arrange
       const userId = "userId" as UserId;
 
-      tokenService.clearAccessToken = jest.fn();
+      (tokenService as any).clearAccessTokenForUser = jest.fn();
       (tokenService as any).clearRefreshToken = jest.fn();
       (tokenService as any).clearClientId = jest.fn();
       (tokenService as any).clearClientSecret = jest.fn();
@@ -2727,7 +2777,7 @@ describe("TokenService", () => {
 
       // Assert
 
-      expect(tokenService.clearAccessToken).toHaveBeenCalledWith(userId);
+      expect((tokenService as any).clearAccessTokenForUser).toHaveBeenCalledWith(userId);
       expect((tokenService as any).clearRefreshToken).toHaveBeenCalledWith(userId);
       expect((tokenService as any).clearClientId).toHaveBeenCalledWith(userId);
       expect((tokenService as any).clearClientSecret).toHaveBeenCalledWith(userId);
@@ -2739,7 +2789,7 @@ describe("TokenService", () => {
 
       globalStateProvider.getFake(ACCOUNT_ACTIVE_ACCOUNT_ID).nextState(userId);
 
-      tokenService.clearAccessToken = jest.fn();
+      (tokenService as any).clearAccessTokenForUser = jest.fn();
       (tokenService as any).clearRefreshToken = jest.fn();
       (tokenService as any).clearClientId = jest.fn();
       (tokenService as any).clearClientSecret = jest.fn();
@@ -2750,7 +2800,7 @@ describe("TokenService", () => {
 
       // Assert
 
-      expect(tokenService.clearAccessToken).toHaveBeenCalledWith(userId);
+      expect((tokenService as any).clearAccessTokenForUser).toHaveBeenCalledWith(userId);
       expect((tokenService as any).clearRefreshToken).toHaveBeenCalledWith(userId);
       expect((tokenService as any).clearClientId).toHaveBeenCalledWith(userId);
       expect((tokenService as any).clearClientSecret).toHaveBeenCalledWith(userId);
@@ -2758,7 +2808,7 @@ describe("TokenService", () => {
 
     it("does not call to clear all tokens when no user id is provided and there is no active user in global state", async () => {
       // Arrange
-      tokenService.clearAccessToken = jest.fn();
+      (tokenService as any).clearAccessTokenForUser = jest.fn();
       (tokenService as any).clearRefreshToken = jest.fn();
       (tokenService as any).clearClientId = jest.fn();
       (tokenService as any).clearClientSecret = jest.fn();

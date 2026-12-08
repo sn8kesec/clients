@@ -421,6 +421,13 @@ export class DefaultConfigService implements ConfigService {
       userId == null
         ? globalConfig$.pipe(map((config) => ({ config, fallback: config })))
         : this.userConfigFor$(userId).pipe(
+            map((config) =>
+              (config?.requestApiUrl != null && config.requestApiUrl !== environment.getApiUrl()) ||
+              (config?.requestAccountSessionId != null &&
+                config.requestAccountSessionId !== sessionId)
+                ? null
+                : config,
+            ),
             switchMap((config) =>
               config == null
                 ? globalConfig$.pipe(map((fallback) => ({ config, fallback })))
@@ -466,6 +473,7 @@ export class DefaultConfigService implements ConfigService {
     sessionId: string | undefined,
   ): Observable<void> {
     return new Observable((subscriber) => {
+      const renewal = new AbortController();
       const handle = setTimeout(() => {
         this.logService.info("Environment did not respond in time, emitting previous config.");
         subscriber.next();
@@ -475,7 +483,12 @@ export class DefaultConfigService implements ConfigService {
         try {
           const requestStartedAt = this.nextRequestStartedAt();
           const apiUrl = environment.getApiUrl();
-          const response = await this.configApiService.get(userId, apiUrl, sessionId);
+          const response = await this.configApiService.get(
+            userId,
+            apiUrl,
+            sessionId,
+            renewal.signal,
+          );
           clearTimeout(handle);
           if (subscriber.closed) {
             return;
@@ -501,6 +514,9 @@ export class DefaultConfigService implements ConfigService {
             );
           }
 
+          if (subscriber.closed) {
+            return;
+          }
           if (userId == null) {
             // update global state with new pulled config
             await this.stateProvider.getGlobal(GLOBAL_SERVER_CONFIGURATIONS).update((configs) => {
@@ -509,6 +525,9 @@ export class DefaultConfigService implements ConfigService {
           } else {
             // The SDK client must hold the new flags before anything observing the stored config reacts.
             await this.sdkService.setFlags(userId, toSdkFeatureFlags(newConfig));
+            if (subscriber.closed) {
+              return;
+            }
             // update state with new pulled config
             await this.stateProvider.setUserState(USER_SERVER_CONFIG, newConfig, userId);
           }
@@ -523,7 +542,10 @@ export class DefaultConfigService implements ConfigService {
         }
       };
       void renew();
-      return () => clearTimeout(handle);
+      return () => {
+        renewal.abort();
+        clearTimeout(handle);
+      };
     });
   }
 

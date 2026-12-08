@@ -77,6 +77,8 @@ import { CipherResponse } from "../vault/models/response/cipher.response";
 export type ApiRequestScope = {
   expectedApiUrl: string;
   expectedAccountSessionId?: string;
+  renewExpiredToken?: boolean;
+  signal?: AbortSignal;
 };
 
 /**

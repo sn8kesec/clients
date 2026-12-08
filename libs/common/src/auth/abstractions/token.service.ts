@@ -31,6 +31,7 @@ export abstract class TokenService {
     vaultTimeout: VaultTimeout,
     refreshToken?: string,
     clientIdClientSecret?: [string, string],
+    requireCurrent?: () => void,
   ): Promise<SetTokensResult>;
 
   /**
@@ -67,6 +68,7 @@ export abstract class TokenService {
     accessToken: string,
     vaultTimeoutAction: VaultTimeoutAction,
     vaultTimeout: VaultTimeout,
+    requireCurrent?: () => void,
   ): Promise<string>;
 
   // TODO: revisit having this public clear method approach once the state service is fully deprecated.

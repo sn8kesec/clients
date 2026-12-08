@@ -168,12 +168,32 @@ export class TokenService implements TokenServiceAbstraction {
     this.activeUserIdGlobalState = this.globalStateProvider.get(ACCOUNT_ACTIVE_ACCOUNT_ID);
   }
 
+  // A refresh write and a later login or logout must reach storage in that order.
+  private readonly tokenWrites = new Map<UserId, Promise<void>>();
+
+  private async writeTokens<T>(userId: UserId, write: () => Promise<T>): Promise<T> {
+    const result = (this.tokenWrites.get(userId) ?? Promise.resolve()).then(write);
+    const settled = result.then(
+      (): void => undefined,
+      (): void => undefined,
+    );
+    this.tokenWrites.set(userId, settled);
+    try {
+      return await result;
+    } finally {
+      if (this.tokenWrites.get(userId) === settled) {
+        this.tokenWrites.delete(userId);
+      }
+    }
+  }
+
   async setTokens(
     accessToken: string,
     vaultTimeoutAction: VaultTimeoutAction,
     vaultTimeout: VaultTimeout,
     refreshToken?: string,
     clientIdClientSecret?: [string, string],
+    requireCurrent?: () => void,
   ): Promise<SetTokensResult> {
     if (!accessToken) {
       throw new Error("Access token is required.");
@@ -195,40 +215,44 @@ export class TokenService implements TokenServiceAbstraction {
       throw new Error("User id not found. Cannot set tokens.");
     }
 
-    const newAccessToken = await this._setAccessToken(
-      accessToken,
-      vaultTimeoutAction,
-      vaultTimeout,
-      userId,
-    );
-
-    const newTokens = new SetTokensResult(newAccessToken);
-
-    if (refreshToken) {
-      newTokens.refreshToken = await this.setRefreshToken(
-        refreshToken,
+    return this.writeTokens(userId, async () => {
+      requireCurrent?.();
+      const newAccessToken = await this._setAccessToken(
+        accessToken,
         vaultTimeoutAction,
         vaultTimeout,
         userId,
+        ...(requireCurrent == null ? [] : ([requireCurrent] as const)),
       );
-    }
 
-    if (clientIdClientSecret != null) {
-      const clientId = await this.setClientId(
-        clientIdClientSecret[0],
-        vaultTimeoutAction,
-        vaultTimeout,
-        userId,
-      );
-      const clientSecret = await this.setClientSecret(
-        clientIdClientSecret[1],
-        vaultTimeoutAction,
-        vaultTimeout,
-        userId,
-      );
-      newTokens.clientIdSecretPair = [clientId, clientSecret];
-    }
-    return newTokens;
+      const newTokens = new SetTokensResult(newAccessToken);
+
+      if (refreshToken) {
+        newTokens.refreshToken = await this.setRefreshToken(
+          refreshToken,
+          vaultTimeoutAction,
+          vaultTimeout,
+          userId,
+        );
+      }
+
+      if (clientIdClientSecret != null) {
+        const clientId = await this.setClientId(
+          clientIdClientSecret[0],
+          vaultTimeoutAction,
+          vaultTimeout,
+          userId,
+        );
+        const clientSecret = await this.setClientSecret(
+          clientIdClientSecret[1],
+          vaultTimeoutAction,
+          vaultTimeout,
+          userId,
+        );
+        newTokens.clientIdSecretPair = [clientId, clientSecret];
+      }
+      return newTokens;
+    });
   }
 
   private async getAccessTokenKey(userId: UserId): Promise<AccessTokenKey | null> {
@@ -344,6 +368,7 @@ export class TokenService implements TokenServiceAbstraction {
     vaultTimeoutAction: VaultTimeoutAction,
     vaultTimeout: VaultTimeout,
     userId: UserId,
+    requireCurrent?: () => void,
   ): Promise<string> {
     const storageLocation = await this.determineStorageLocation(
       vaultTimeoutAction,
@@ -351,6 +376,7 @@ export class TokenService implements TokenServiceAbstraction {
       true,
     );
 
+    requireCurrent?.();
     switch (storageLocation) {
       case TokenStorageLocation.SecureStorage: {
         // Secure storage implementations have variable length limitations (Windows), so we cannot
@@ -369,8 +395,10 @@ export class TokenService implements TokenServiceAbstraction {
           await this.singleUserStateProvider
             .get(userId, ACCESS_TOKEN_DISK)
             .update((_) => encryptedAccessToken.encryptedString, {
-              shouldUpdate: (previousValue) =>
-                previousValue !== encryptedAccessToken.encryptedString,
+              shouldUpdate: (previousValue) => {
+                requireCurrent?.();
+                return previousValue !== encryptedAccessToken.encryptedString;
+              },
             });
 
           // If we've successfully stored the encrypted access token to disk, we can return the decrypted access token
@@ -380,6 +408,7 @@ export class TokenService implements TokenServiceAbstraction {
           // Then, we can clear the memory state location to enforce that a single location holds the access token at a time.
           await this.clearAccessTokenMemoryLocation(userId);
         } catch (error) {
+          requireCurrent?.();
           this.logService.error(
             `SetAccessToken: storing encrypted access token in secure storage failed. Falling back to disk storage.`,
             error,
@@ -389,7 +418,10 @@ export class TokenService implements TokenServiceAbstraction {
           decryptedAccessToken = await this.singleUserStateProvider
             .get(userId, ACCESS_TOKEN_DISK)
             .update((_) => accessToken, {
-              shouldUpdate: (previousValue) => previousValue !== accessToken,
+              shouldUpdate: (previousValue) => {
+                requireCurrent?.();
+                return previousValue !== accessToken;
+              },
             });
           // Then, we can clear the memory state location to enforce that a single location holds the access token at a time.
           await this.clearAccessTokenMemoryLocation(userId);
@@ -402,7 +434,10 @@ export class TokenService implements TokenServiceAbstraction {
         const newAccessToken = await this.singleUserStateProvider
           .get(userId, ACCESS_TOKEN_DISK)
           .update((_) => accessToken, {
-            shouldUpdate: (previousValue) => previousValue !== accessToken,
+            shouldUpdate: (previousValue) => {
+              requireCurrent?.();
+              return previousValue !== accessToken;
+            },
           });
         // Then, we can clear the memory state location to enforce that a single location holds the access token at a time.
         await this.clearAccessTokenMemoryLocation(userId);
@@ -412,7 +447,10 @@ export class TokenService implements TokenServiceAbstraction {
         // Access token stored in memory due to vault timeout settings
         const newAccessToken = await this.singleUserStateProvider
           .get(userId, ACCESS_TOKEN_MEMORY)
-          .update((_) => accessToken);
+          .update(() => {
+            requireCurrent?.();
+            return accessToken;
+          });
         // Then, we can clear the disk state location to enforce that a single location holds the access token at a time.
         await this.clearAccessTokenDiskLocation(userId);
         return newAccessToken;
@@ -424,6 +462,7 @@ export class TokenService implements TokenServiceAbstraction {
     accessToken: string,
     vaultTimeoutAction: VaultTimeoutAction,
     vaultTimeout: VaultTimeout,
+    requireCurrent?: () => void,
   ): Promise<string> {
     if (!accessToken) {
       throw new Error("Access token is required.");
@@ -444,7 +483,16 @@ export class TokenService implements TokenServiceAbstraction {
       throw new Error("Vault Timeout Action is required.");
     }
 
-    return await this._setAccessToken(accessToken, vaultTimeoutAction, vaultTimeout, userId);
+    return this.writeTokens(userId, () => {
+      requireCurrent?.();
+      return this._setAccessToken(
+        accessToken,
+        vaultTimeoutAction,
+        vaultTimeout,
+        userId,
+        requireCurrent,
+      );
+    });
   }
 
   async clearAccessToken(userId?: UserId): Promise<void> {
@@ -455,6 +503,10 @@ export class TokenService implements TokenServiceAbstraction {
       throw new Error("User id not found. Cannot clear access token.");
     }
 
+    return this.writeTokens(userId, () => this.clearAccessTokenForUser(userId));
+  }
+
+  private async clearAccessTokenForUser(userId: UserId): Promise<void> {
     // TODO: re-eval this implementation once we get shared key definitions for vault timeout and vault timeout action data.
     // we can't determine storage location w/out vaultTimeoutAction and vaultTimeout
     // but we can simply clear all locations to avoid the need to require those parameters.
@@ -956,12 +1008,14 @@ export class TokenService implements TokenServiceAbstraction {
       throw new Error("User id not found. Cannot clear tokens.");
     }
 
-    await Promise.all([
-      this.clearAccessToken(userId),
-      this.clearRefreshToken(userId),
-      this.clearClientId(userId),
-      this.clearClientSecret(userId),
-    ]);
+    await this.writeTokens(userId, async () => {
+      await Promise.all([
+        this.clearAccessTokenForUser(userId),
+        this.clearRefreshToken(userId),
+        this.clearClientId(userId),
+        this.clearClientSecret(userId),
+      ]);
+    });
   }
 
   async cleanupTokenStorage(userIds: UserId[]): Promise<void> {

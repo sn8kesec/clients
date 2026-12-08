@@ -308,6 +308,101 @@ describe("ApiService", () => {
       }
     });
 
+    it("renews and retries legacy config within its original request scope", async () => {
+      const url = "https://config.example.com";
+      const identityUrl = "https://identity.example.com";
+      environmentService.getEnvironment$.mockReturnValue(
+        of({
+          getApiUrl: () => url,
+          getIdentityUrl: () => identityUrl,
+        } satisfies Partial<Environment> as Environment),
+      );
+      tokenService.getAccessToken.mockResolvedValueOnce("expired").mockResolvedValue("renewed");
+      tokenService.tokenNeedsRefresh.mockResolvedValueOnce(true).mockResolvedValue(false);
+      tokenService.getRefreshToken.mockResolvedValue("fixture_refresh");
+      tokenService.decodeAccessToken
+        .mockResolvedValueOnce({ client_id: "desktop" } as any)
+        .mockResolvedValueOnce({ sub: testActiveUser } as any);
+      vaultTimeoutSettingsService.getVaultTimeoutActionByUserId$.mockReturnValue(
+        of(VaultTimeoutAction.Lock),
+      );
+      vaultTimeoutSettingsService.getVaultTimeoutByUserId$.mockReturnValue(
+        of(VaultTimeoutStringType.Never),
+      );
+      tokenService.setTokens.mockResolvedValue({ accessToken: "renewed" } as any);
+      const fetch = jest
+        .fn<Promise<Response>, [Request]>()
+        .mockResolvedValueOnce({
+          status: 200,
+          json: async () => ({
+            access_token: "renewed",
+            refresh_token: "rotated",
+            token_type: "Bearer",
+          }),
+        } as Response)
+        .mockResolvedValueOnce({ status: 401, headers: new Headers() } as Response)
+        .mockResolvedValueOnce({
+          status: 200,
+          headers: new Headers({ "content-type": "application/json" }),
+          json: async () => ({ featureStates: {} }),
+        } as Response);
+      sut.nativeFetch = fetch;
+
+      await expect(
+        sut.send("GET", "/config", null, testActiveUser, true, {
+          expectedApiUrl: url,
+          renewExpiredToken: true,
+        }),
+      ).resolves.toEqual({ featureStates: {} });
+
+      expect(fetch.mock.calls.map(([request]) => request.url)).toEqual([
+        identityUrl + "/connect/token",
+        url + "/config",
+        url + "/config",
+      ]);
+      expect(fetch.mock.calls[1][0].headers.get("Authorization")).toBe("Bearer renewed");
+      expect(tokenService.setTokens).toHaveBeenCalledWith(
+        "renewed",
+        VaultTimeoutAction.Lock,
+        VaultTimeoutStringType.Never,
+        "rotated",
+        undefined,
+        expect.any(Function),
+      );
+    });
+
+    it("does not dispatch a legacy token renewal after the sign-in changes", async () => {
+      const account = { id: testActiveUser, ...mockAccountInfoWith({ sessionId: "original" }) };
+      const activeAccount = new BehaviorSubject(account);
+      accountService.activeAccount$ = activeAccount;
+      const url = "https://config.example.com";
+      environmentService.getEnvironment$.mockReturnValue(
+        of({
+          getApiUrl: () => url,
+          getIdentityUrl: () => "https://identity.example.com",
+        } satisfies Partial<Environment> as Environment),
+      );
+      tokenService.getAccessToken.mockResolvedValue("expired");
+      tokenService.tokenNeedsRefresh.mockResolvedValue(true);
+      tokenService.getRefreshToken.mockImplementation(async () => {
+        activeAccount.next({ ...account, sessionId: "replacement" });
+        return "fixture_refresh";
+      });
+      tokenService.decodeAccessToken.mockResolvedValue({ client_id: "desktop" } as any);
+      sut.nativeFetch = jest.fn();
+
+      await expect(
+        sut.send("GET", "/config", null, testActiveUser, true, {
+          expectedApiUrl: url,
+          expectedAccountSessionId: account.sessionId,
+          renewExpiredToken: true,
+        }),
+      ).rejects.toThrow("The API request's environment or sign-in changed.");
+
+      expect(sut.nativeFetch).not.toHaveBeenCalled();
+      expect(tokenService.setTokens).not.toHaveBeenCalled();
+    });
+
     it("authenticates with non-active user when user is passed in", async () => {
       environmentService.environment$ = of({
         getApiUrl: () => "https://example.com",

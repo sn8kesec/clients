@@ -9,5 +9,6 @@ export abstract class ConfigApiServiceAbstraction {
     userId: UserId | null,
     expectedApiUrl: string,
     expectedAccountSessionId?: string,
+    renewalSignal?: AbortSignal,
   ): Promise<ServerConfigResponse>;
 }

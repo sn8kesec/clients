@@ -134,6 +134,15 @@ describe("DefaultServerCommunicationConfigService", () => {
       expect(next).toHaveBeenCalledTimes(1);
     });
 
+    it("leaves redirect-error requests out of cookie bootstrap", async () => {
+      const request = new Request("https://vault.acme.com/api/config", { redirect: "error" });
+      next.mockRejectedValueOnce(new Error("Redirect rejected"));
+
+      await expect(middleware(request, next)).rejects.toThrow("Redirect rejected");
+      expect(next).toHaveBeenCalledWith(request);
+      expect(mockClientInstance.needsBootstrap).not.toHaveBeenCalled();
+    });
+
     it("first call uses redirect: manual clone, not original request", async () => {
       const ok = { status: 200, type: "default" } as Response;
       next.mockResolvedValueOnce(ok);
