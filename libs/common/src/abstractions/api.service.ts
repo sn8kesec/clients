@@ -78,6 +78,7 @@ export type ApiRequestScope = {
   expectedApiUrl: string;
   expectedAccountSessionId?: string;
   renewExpiredToken?: boolean;
+  expectedIdentityUrl?: string;
   signal?: AbortSignal;
 };
 

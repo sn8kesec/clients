@@ -88,7 +88,10 @@ export function toSdkFeatureFlags(config: ServerConfig | null): Map<string, bool
 }
 
 const environmentComparer = (previous: Environment, current: Environment) => {
-  return previous.getApiUrl() === current.getApiUrl();
+  return (
+    previous.getApiUrl() === current.getApiUrl() &&
+    previous.getIdentityUrl() === current.getIdentityUrl()
+  );
 };
 
 function newestRequestConfig(latest: ServerConfig | null, candidate: ServerConfig | null) {
@@ -483,12 +486,10 @@ export class DefaultConfigService implements ConfigService {
         try {
           const requestStartedAt = this.nextRequestStartedAt();
           const apiUrl = environment.getApiUrl();
-          const response = await this.configApiService.get(
-            userId,
-            apiUrl,
-            sessionId,
-            renewal.signal,
-          );
+          const response = await this.configApiService.get(userId, apiUrl, sessionId, {
+            signal: renewal.signal,
+            identityUrl: environment.getIdentityUrl(),
+          });
           clearTimeout(handle);
           if (subscriber.closed) {
             return;

@@ -1294,6 +1294,7 @@ function serverConfigResponseFactory(
 function environmentFactory(apiUrl: string, isCloud: boolean = true) {
   return {
     getApiUrl: () => apiUrl,
+    getIdentityUrl: () => apiUrl,
     isCloud: () => isCloud,
   } as Environment;
 }

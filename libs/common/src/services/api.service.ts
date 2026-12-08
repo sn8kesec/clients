@@ -1506,7 +1506,7 @@ export class ApiService implements ApiServiceAbstraction {
     ).pipe(shareReplay({ bufferSize: 1, refCount: true }));
     const requestState$ = combineLatest([environment$, account$]);
     let scopeChanged = false;
-    let identityUrl: string | undefined;
+    let identityUrl = scope?.expectedIdentityUrl;
     const scopeWatcher = new Subscription();
     if (scope != null) {
       const onScopeError = () => {

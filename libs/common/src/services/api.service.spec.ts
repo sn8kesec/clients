@@ -371,6 +371,28 @@ describe("ApiService", () => {
       );
     });
 
+    it("rejects a renewal if the configured identity URL already changed", async () => {
+      const url = "https://config.example.com";
+      environmentService.getEnvironment$.mockReturnValue(
+        of({
+          getApiUrl: () => url,
+          getIdentityUrl: () => "https://replacement-identity.example.com",
+        } satisfies Partial<Environment> as Environment),
+      );
+      sut.nativeFetch = jest.fn();
+
+      await expect(
+        sut.send("GET", "/config", null, testActiveUser, true, {
+          expectedApiUrl: url,
+          expectedIdentityUrl: "https://identity.example.com",
+          renewExpiredToken: true,
+        }),
+      ).rejects.toThrow("The API request's environment or sign-in changed.");
+
+      expect(tokenService.getAccessToken).not.toHaveBeenCalled();
+      expect(sut.nativeFetch).not.toHaveBeenCalled();
+    });
+
     it("does not dispatch a legacy token renewal after the sign-in changes", async () => {
       const account = { id: testActiveUser, ...mockAccountInfoWith({ sessionId: "original" }) };
       const activeAccount = new BehaviorSubject(account);
