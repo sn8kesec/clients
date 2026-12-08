@@ -85,6 +85,9 @@ export class DefaultServerCommunicationConfigService implements ServerCommunicat
 
   private buildRedirectMiddleware(): FetchMiddleware {
     return async (request: Request, next: FetchFn): Promise<Response> => {
+      if (request.redirect === "error") {
+        return next(request);
+      }
       const manualRequest = new Request(request.clone(), { redirect: "manual" });
       const response = await next(manualRequest);
 

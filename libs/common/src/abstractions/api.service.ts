@@ -74,6 +74,14 @@ import { UserId } from "../types/guid";
 import { AttachmentResponse } from "../vault/models/response/attachment.response";
 import { CipherResponse } from "../vault/models/response/cipher.response";
 
+export type ApiRequestScope = {
+  expectedApiUrl: string;
+  expectedAccountSessionId?: string;
+  renewExpiredToken?: boolean;
+  expectedIdentityUrl?: string;
+  signal?: AbortSignal;
+};
+
 /**
  * @deprecated The `ApiService` class is deprecated and calls should be extracted into individual
  * api services. The `send` method is still allowed to be used within api services. For background
@@ -87,7 +95,7 @@ export abstract class ApiService {
     body: any,
     authed: true,
     hasResponse: boolean,
-    apiUrl?: string | null,
+    apiUrl?: string | ApiRequestScope | null,
     alterHeaders?: (header: Headers) => void,
   ): Promise<any>;
 
@@ -98,7 +106,7 @@ export abstract class ApiService {
     body: any,
     authed: false,
     hasResponse: boolean,
-    apiUrl?: string | null,
+    apiUrl?: string | ApiRequestScope | null,
     alterHeaders?: (header: Headers) => void,
   ): Promise<any>;
 
@@ -109,7 +117,7 @@ export abstract class ApiService {
     body: any,
     userId: UserId,
     hasResponse: boolean,
-    apiUrl?: string | null,
+    apiUrl?: string | ApiRequestScope | null,
     alterHeaders?: (headers: Headers) => void,
   ): Promise<any>;
 

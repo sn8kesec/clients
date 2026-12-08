@@ -63,6 +63,7 @@ const LOGGED_OUT_INFO: AccountInfo = {
   emailVerified: false,
   name: undefined,
   creationDate: undefined,
+  sessionId: undefined,
 };
 
 /**
@@ -148,7 +149,7 @@ export class AccountServiceImplementation implements InternalAccountService {
 
     await this.accountsState.update((accounts) => {
       accounts ||= {};
-      accounts[userId] = accountData;
+      accounts[userId] = { ...accountData, sessionId: Utils.newGuid() };
       return accounts;
     });
     await this.setAccountActivity(userId, new Date());
@@ -275,6 +276,7 @@ export class AccountServiceImplementation implements InternalAccountService {
       a.email === b.email &&
       a.emailVerified === b.emailVerified &&
       a.name === b.name &&
+      a.sessionId === b.sessionId &&
       a.creationDate?.getTime() === b.creationDate?.getTime()
     );
   }

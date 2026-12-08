@@ -166,7 +166,18 @@ describe("accountService", () => {
       await sut.addAccount(userId, userInfo);
       const currentValue = await firstValueFrom(sut.accounts$);
 
-      expect(currentValue).toEqual({ [userId]: userInfo });
+      expect(currentValue).toEqual({ [userId]: { ...userInfo, sessionId: expect.any(String) } });
+    });
+
+    it("assigns the same account a new session identifier each time it signs in", async () => {
+      await sut.addAccount(userId, userInfo);
+      const firstSessionId = (await firstValueFrom(sut.accounts$))[userId].sessionId;
+
+      await sut.clean(userId);
+      expect((await firstValueFrom(sut.accounts$))[userId].sessionId).toBeUndefined();
+
+      await sut.addAccount(userId, userInfo);
+      expect((await firstValueFrom(sut.accounts$))[userId].sessionId).not.toBe(firstSessionId);
     });
 
     it("sets the last active date of the account to now", async () => {

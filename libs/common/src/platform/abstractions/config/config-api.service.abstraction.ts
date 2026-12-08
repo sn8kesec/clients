@@ -1,9 +1,19 @@
 import { UserId } from "../../../types/guid";
 import { ServerConfigResponse } from "../../models/response/server-config.response";
 
+export interface ConfigRenewalContext {
+  signal: AbortSignal;
+  identityUrl: string;
+}
+
 export abstract class ConfigApiServiceAbstraction {
   /**
    * Fetches the server configuration for the given user. If no user is provided, the configuration will not contain user-specific context.
    */
-  abstract get(userId: UserId | null): Promise<ServerConfigResponse>;
+  abstract get(
+    userId: UserId | null,
+    expectedApiUrl: string,
+    expectedAccountSessionId?: string,
+    renewal?: ConfigRenewalContext,
+  ): Promise<ServerConfigResponse>;
 }

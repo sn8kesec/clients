@@ -1,12 +1,20 @@
 // FIXME: Update this file to be type safe and remove this and next line
 // @ts-strict-ignore
-import { firstValueFrom, map } from "rxjs";
+import {
+  combineLatest,
+  firstValueFrom,
+  isObservable,
+  map,
+  of,
+  shareReplay,
+  Subscription,
+} from "rxjs";
 
 // This import has been flagged as unallowed for this class. It may be involved in a circular dependency loop.
 // eslint-disable-next-line no-restricted-imports
 import { CreateCollectionRequest, UpdateCollectionRequest } from "@bitwarden/admin-console/common";
 
-import { ApiService as ApiServiceAbstraction } from "../abstractions/api.service";
+import { ApiRequestScope, ApiService as ApiServiceAbstraction } from "../abstractions/api.service";
 import { OrganizationConnectionType } from "../admin-console/enums";
 import {
   CollectionAccessDetailsResponse,
@@ -104,6 +112,13 @@ export type HttpOperations = {
   createRequest: (url: string, request: RequestInit) => Request;
 };
 
+type ScopedTokenRefresh = {
+  environment: Environment;
+  key: string;
+  requireCurrent: () => void;
+  isActiveSessionCurrent: () => boolean;
+};
+
 export const EventUploadBatchSize = 100;
 
 /**
@@ -114,7 +129,10 @@ export const EventUploadBatchSize = 100;
 export class ApiService implements ApiServiceAbstraction {
   private device: DeviceType;
   private deviceType: string;
-  private refreshTokenPromise: Record<UserId, Promise<string>> = {};
+  private refreshTokenPromise = new Map<
+    UserId,
+    { key?: string; promise: Promise<string>; hasUnscopedCaller: boolean }
+  >();
 
   /**
    * The message (responseJson.ErrorModel.Message) that comes back from the server when a new device verification is required.
@@ -150,6 +168,7 @@ export class ApiService implements ApiServiceAbstraction {
   async postIdentityToken(
     request:
       UserApiTokenRequest | PasswordTokenRequest | SsoTokenRequest | WebAuthnLoginTokenRequest,
+    scope?: ScopedTokenRefresh,
   ): Promise<
     | IdentityTokenResponse
     | IdentityTwoFactorResponse
@@ -170,16 +189,18 @@ export class ApiService implements ApiServiceAbstraction {
         ? request.toIdentityToken()
         : request.toIdentityToken(this.platformUtilsService.getClientType());
 
-    const env = await firstValueFrom(this.environmentService.environment$);
+    const env = scope?.environment ?? (await firstValueFrom(this.environmentService.environment$));
 
-    const response = await this.fetch(
-      this.httpOperations.createRequest(env.getIdentityUrl() + "/connect/token", {
+    const response = await this.fetchInScope(
+      env.getIdentityUrl() + "/connect/token",
+      {
         body: this.qsStringify(identityToken),
         credentials: await this.getCredentials(env),
         cache: "no-store",
         headers: headers,
         method: "POST",
-      }),
+      },
+      scope?.requireCurrent,
     );
 
     let responseJson: any = null;
@@ -187,6 +208,7 @@ export class ApiService implements ApiServiceAbstraction {
       responseJson = await response.json();
     }
 
+    scope?.requireCurrent();
     if (responseJson != null) {
       if (response.status === 200) {
         return new IdentityTokenResponse(responseJson);
@@ -1118,7 +1140,7 @@ export class ApiService implements ApiServiceAbstraction {
     this.middlewares.push(middleware);
   }
 
-  async fetch(request: Request): Promise<Response> {
+  async fetch(request: Request, beforeDispatch?: (request: Request) => void): Promise<Response> {
     if (!request.url.startsWith("https://") && !this.platformUtilsService.isDev()) {
       throw new InsecureUrlNotAllowedError();
     }
@@ -1129,12 +1151,23 @@ export class ApiService implements ApiServiceAbstraction {
     }
     await this.applyPlatformHeaders(request.headers);
 
-    const pipeline = buildFetchPipeline(this.middlewares, (req) => this.nativeFetch(req));
+    const pipeline = buildFetchPipeline(this.middlewares, (req) =>
+      beforeDispatch == null ? this.nativeFetch(req) : this.nativeFetch(req, beforeDispatch),
+    );
     return pipeline(request);
   }
 
-  nativeFetch(request: Request): Promise<Response> {
+  async nativeFetch(
+    request: Request,
+    beforeDispatch?: (request: Request) => void,
+  ): Promise<Response> {
+    await this.prepareNativeRequest(request);
+    beforeDispatch?.(request);
     return fetch(request);
+  }
+
+  protected prepareNativeRequest(_request: Request): void | Promise<void> {
+    return undefined;
   }
 
   nativeXMLHttpRequest(
@@ -1302,36 +1335,74 @@ export class ApiService implements ApiServiceAbstraction {
     );
   }
 
-  // Keep the running refreshTokenPromise to prevent parallel calls.
-  protected refreshToken(userId: UserId): Promise<string> {
-    if (this.refreshTokenPromise[userId] === undefined) {
-      // TODO: Have different promise for each user
-      this.refreshTokenPromise[userId] = this.internalRefreshToken(userId);
-      void this.refreshTokenPromise[userId].finally(() => {
-        delete this.refreshTokenPromise[userId];
-      });
+  protected async refreshToken(userId: UserId, scope?: ScopedTokenRefresh): Promise<string> {
+    const existing = this.refreshTokenPromise.get(userId);
+    if (existing != null) {
+      if (scope != null && existing.key !== scope.key) {
+        throw new Error("An access token refresh from another request scope is still pending.");
+      }
+      if (scope == null) {
+        existing.hasUnscopedCaller = true;
+      }
+      return existing.promise;
     }
-    return this.refreshTokenPromise[userId];
+
+    // Only one renewal may use the account's refresh token at a time.
+    const entry = {
+      key: scope?.key,
+      hasUnscopedCaller: scope == null,
+      promise: undefined as Promise<string>,
+    };
+    const closeToJoiners = () => {
+      if (this.refreshTokenPromise.get(userId) === entry) {
+        this.refreshTokenPromise.delete(userId);
+      }
+    };
+    // Callers keep joining while an accepted logout runs. A suppressed logout closes the renewal,
+    // so a later caller runs its own renewal and error handling.
+    entry.promise = this.internalRefreshToken(userId, scope, () => {
+      const logout = entry.hasUnscopedCaller && (scope == null || scope.isActiveSessionCurrent());
+      if (!logout) {
+        closeToJoiners();
+      }
+      return logout;
+    });
+    this.refreshTokenPromise.set(userId, entry);
+    try {
+      return await entry.promise;
+    } finally {
+      closeToJoiners();
+    }
   }
 
-  private async internalRefreshToken(userId: UserId): Promise<string> {
+  private async internalRefreshToken(
+    userId: UserId,
+    scope?: ScopedTokenRefresh,
+    decideLogout: () => boolean = () => true,
+  ): Promise<string> {
     const refreshToken = await this.tokenService.getRefreshToken(userId);
     if (refreshToken != null && refreshToken !== "") {
-      return await this.refreshAccessToken(userId);
+      return await this.refreshAccessToken(userId, scope, decideLogout);
     }
 
     const clientId = await this.tokenService.getClientId(userId);
     const clientSecret = await this.tokenService.getClientSecret(userId);
     if (!Utils.isNullOrWhitespace(clientId) && !Utils.isNullOrWhitespace(clientSecret)) {
-      return await this.refreshApiToken(userId);
+      return await this.refreshApiToken(userId, scope);
     }
 
-    this.refreshAccessTokenErrorCallback();
+    if (scope == null || decideLogout()) {
+      this.refreshAccessTokenErrorCallback();
+    }
 
     throw new Error("Cannot refresh access token, no refresh token or api keys are stored.");
   }
 
-  private async refreshAccessToken(userId: UserId): Promise<string> {
+  private async refreshAccessToken(
+    userId: UserId,
+    scope?: ScopedTokenRefresh,
+    decideLogout: () => boolean = () => true,
+  ): Promise<string> {
     const refreshToken = await this.tokenService.getRefreshToken(userId);
     if (refreshToken == null || refreshToken === "") {
       throw new Error();
@@ -1345,10 +1416,12 @@ export class ApiService implements ApiServiceAbstraction {
       headers.set("User-Agent", this.customUserAgent);
     }
 
-    const env = await firstValueFrom(this.environmentService.getEnvironment$(userId));
+    const env =
+      scope?.environment ?? (await firstValueFrom(this.environmentService.getEnvironment$(userId)));
     const decodedToken = await this.tokenService.decodeAccessToken(userId);
-    const response = await this.fetch(
-      this.httpOperations.createRequest(env.getIdentityUrl() + "/connect/token", {
+    const response = await this.fetchInScope(
+      env.getIdentityUrl() + "/connect/token",
+      {
         body: this.qsStringify({
           grant_type: "refresh_token",
           client_id: decodedToken.client_id,
@@ -1358,7 +1431,8 @@ export class ApiService implements ApiServiceAbstraction {
         credentials: await this.getCredentials(env),
         headers: headers,
         method: "POST",
-      }),
+      },
+      scope?.requireCurrent,
     );
 
     if (response.status === 200) {
@@ -1368,29 +1442,40 @@ export class ApiService implements ApiServiceAbstraction {
       const newDecodedAccessToken = await this.tokenService.decodeAccessToken(
         tokenResponse.accessToken,
       );
-      const userId = newDecodedAccessToken.sub;
+      if (scope != null && newDecodedAccessToken.sub !== userId) {
+        throw new Error("The access token renewal returned credentials for a different account.");
+      }
+      const refreshedUserId = newDecodedAccessToken.sub;
 
       const vaultTimeoutAction = await firstValueFrom(
-        this.vaultTimeoutSettingsService.getVaultTimeoutActionByUserId$(userId),
+        this.vaultTimeoutSettingsService.getVaultTimeoutActionByUserId$(refreshedUserId),
       );
       const vaultTimeout = await firstValueFrom(
-        this.vaultTimeoutSettingsService.getVaultTimeoutByUserId$(userId),
+        this.vaultTimeoutSettingsService.getVaultTimeoutByUserId$(refreshedUserId),
       );
 
-      const refreshedTokens = await this.tokenService.setTokens(
+      scope?.requireCurrent();
+      const tokenArgs = [
         tokenResponse.accessToken,
         vaultTimeoutAction as VaultTimeoutAction,
         vaultTimeout,
         tokenResponse.refreshToken,
-      );
+      ] as const;
+      const refreshedTokens =
+        scope == null
+          ? await this.tokenService.setTokens(...tokenArgs)
+          : await this.tokenService.setTokens(...tokenArgs, undefined, scope.requireCurrent);
       return refreshedTokens.accessToken;
     } else {
-      const error = await this.handleTokenRefreshRequestError(response);
+      const error = await this.handleTokenRefreshRequestError(
+        response,
+        () => scope == null || decideLogout(),
+      );
       return Promise.reject(error);
     }
   }
 
-  protected async refreshApiToken(userId: UserId): Promise<string> {
+  protected async refreshApiToken(userId: UserId, scope?: ScopedTokenRefresh): Promise<string> {
     const clientId = await this.tokenService.getClientId(userId);
     const clientSecret = await this.tokenService.getClientSecret(userId);
 
@@ -1403,7 +1488,10 @@ export class ApiService implements ApiServiceAbstraction {
       deviceRequest,
     );
 
-    const response = await this.postIdentityToken(tokenRequest);
+    const response =
+      scope == null
+        ? await this.postIdentityToken(tokenRequest)
+        : await this.postIdentityToken(tokenRequest, scope);
     if (!(response instanceof IdentityTokenResponse)) {
       throw new Error("Invalid response received when refreshing api token");
     }
@@ -1423,10 +1511,12 @@ export class ApiService implements ApiServiceAbstraction {
       this.vaultTimeoutSettingsService.getVaultTimeoutByUserId$(userId),
     );
 
+    scope?.requireCurrent();
     const refreshedToken = await this.tokenService.setAccessToken(
       response.accessToken,
       vaultTimeoutAction as VaultTimeoutAction,
       vaultTimeout,
+      ...(scope == null ? [] : ([scope.requireCurrent] as const)),
     );
     return refreshedToken;
   }
@@ -1437,79 +1527,224 @@ export class ApiService implements ApiServiceAbstraction {
     body: any,
     authedOrUserId: UserId | boolean,
     hasResponse: boolean,
-    apiUrl?: string | null,
+    apiUrl?: string | ApiRequestScope | null,
     alterHeaders?: (headers: Headers) => void,
   ): Promise<any> {
     // We assume that if there is a UserId making the request, it is also an authenticated
     // request and we will attempt to add an access token to the request.
     const userIdMakingRequest = await this.getUserIdMakingRequest(authedOrUserId);
 
-    const environment = await firstValueFrom(
-      userIdMakingRequest == null
-        ? this.environmentService.environment$
-        : this.environmentService.getEnvironment$(userIdMakingRequest),
-    );
-    apiUrl = Utils.isNullOrWhitespace(apiUrl) ? environment.getApiUrl() : apiUrl;
-
-    const requestUrl = await this.buildSafeApiRequestUrl(apiUrl, path);
-
-    let request = await this.buildRequest(
-      method,
-      userIdMakingRequest,
-      environment,
-      hasResponse,
-      body,
-      alterHeaders,
-    );
-
-    let response = await this.fetch(this.httpOperations.createRequest(requestUrl, request));
-
-    // First, check to see if we were making an authenticated request and received an Unauthorized (401)
-    // response.  This could mean that we attempted to make a request with an expired access token.
-    // If so, attempt to refresh the token and try again.
-    if (
-      hasResponse &&
+    const scope = apiUrl != null && typeof apiUrl === "object" ? apiUrl : undefined;
+    const environment$ = (
+      userIdMakingRequest != null
+        ? this.environmentService.getEnvironment$(userIdMakingRequest)
+        : scope == null
+          ? this.environmentService.environment$
+          : this.environmentService.globalEnvironment$
+    ).pipe(shareReplay({ bufferSize: 1, refCount: true }));
+    const account$ = (
+      scope != null && userIdMakingRequest != null ? this.accountService.activeAccount$ : of(null)
+    ).pipe(shareReplay({ bufferSize: 1, refCount: true }));
+    const tracksUserAccount =
+      scope?.renewExpiredToken === true &&
       userIdMakingRequest != null &&
-      response.status === HttpStatusCode.Unauthorized
-    ) {
-      this.logService.warning(
-        "Unauthorized response received for request to " + path + ". Attempting request again.",
+      isObservable(this.accountService.accounts$);
+    const userAccount$ = (
+      tracksUserAccount
+        ? this.accountService.accounts$.pipe(map((accounts) => accounts?.[userIdMakingRequest]))
+        : of(undefined)
+    ).pipe(shareReplay({ bufferSize: 1, refCount: true }));
+    const requestState$ = combineLatest([environment$, account$, userAccount$]);
+    let scopeChanged = false;
+    let refreshScopeChanged = false;
+    let activeSessionChanged = false;
+    let identityUrl = scope?.expectedIdentityUrl;
+    const scopeWatcher = new Subscription();
+    if (scope != null) {
+      const onScopeError = () => {
+        scopeChanged = true;
+        refreshScopeChanged = true;
+        activeSessionChanged = true;
+      };
+      scopeWatcher.add(
+        environment$.subscribe({
+          next: (environment) => {
+            scopeChanged ||= environment.getApiUrl() !== scope.expectedApiUrl;
+            if (scope.renewExpiredToken) {
+              identityUrl ??= environment.getIdentityUrl();
+              const identityChanged = environment.getIdentityUrl() !== identityUrl;
+              scopeChanged ||= identityChanged;
+              refreshScopeChanged ||= identityChanged;
+            }
+          },
+          error: onScopeError,
+        }),
       );
-      request = await this.buildRequest(
-        method,
-        userIdMakingRequest,
-        environment,
-        hasResponse,
-        body,
-        alterHeaders,
-      );
-      response = await this.fetch(this.httpOperations.createRequest(requestUrl, request));
+      if (userIdMakingRequest != null) {
+        scopeWatcher.add(
+          account$.subscribe({
+            next: (account) => {
+              const activeChanged =
+                account?.id !== userIdMakingRequest ||
+                account?.sessionId !== scope.expectedAccountSessionId;
+              scopeChanged ||= activeChanged;
+              activeSessionChanged ||= activeChanged;
+              if (!tracksUserAccount) {
+                refreshScopeChanged ||= activeChanged;
+              }
+            },
+            error: onScopeError,
+          }),
+        );
+        if (tracksUserAccount) {
+          scopeWatcher.add(
+            userAccount$.subscribe({
+              next: (account) => {
+                refreshScopeChanged ||=
+                  account == null ||
+                  Utils.isNullOrWhitespace(account.email) ||
+                  account.sessionId !== scope.expectedAccountSessionId;
+              },
+              error: onScopeError,
+            }),
+          );
+        }
+      }
     }
 
-    // At this point we are processing either the initial response or the response for the retry with the refreshed
-    // access token.
-    const responseType = response.headers.get("content-type");
-    const responseIsJson = responseType != null && responseType.indexOf("application/json") !== -1;
-    const responseIsCsv = responseType != null && responseType.indexOf("text/csv") !== -1;
-    const responseIsBlob =
-      responseType != null && responseType.indexOf("application/octet-stream") !== -1;
-    const responseIsSuccess =
-      response.status === HttpStatusCode.Ok || response.status === HttpStatusCode.Created;
-    if (hasResponse && responseIsSuccess && responseIsJson) {
-      const responseJson = await response.json();
-      return responseJson;
-    } else if (hasResponse && responseIsSuccess && responseIsCsv) {
-      return await response.text();
-    } else if (hasResponse && responseIsSuccess && responseIsBlob) {
-      const disposition = response.headers.get("Content-Disposition") ?? "";
-      const match = disposition.match(/filename[^;=\n]*=((['"]).*?\2|[^;\n]*)/);
-      const fileName = match ? match[1].replace(/['"]/g, "") : "download";
-      const blob = await response.blob();
-      return { blob, fileName };
-    } else if (!responseIsSuccess && response.status !== HttpStatusCode.NoContent) {
-      const error = await this.handleApiRequestError(response, userIdMakingRequest != null);
-      return Promise.reject(error);
+    try {
+      const [environment] = await firstValueFrom(requestState$);
+      const environmentApiUrl = environment.getApiUrl();
+      const requireCurrentRefreshScope = () => {
+        if (refreshScopeChanged) {
+          throw new Error("The API request's environment or sign-in changed.");
+        }
+      };
+      const requireCurrentScope = () => {
+        if (scopeChanged || refreshScopeChanged || scope?.signal?.aborted) {
+          throw new Error("The API request's environment or sign-in changed.");
+        }
+      };
+      const requestApiUrl =
+        typeof apiUrl === "string" && !Utils.isNullOrWhitespace(apiUrl)
+          ? apiUrl
+          : environmentApiUrl;
+      const requestUrl = this.buildSafeApiRequestUrl(requestApiUrl, path);
+
+      // Token renewal stays bound to the sign-in and identity URL, not the caller's cancellation signal.
+      const refreshScope: ScopedTokenRefresh | undefined = scope?.renewExpiredToken
+        ? {
+            environment,
+            key: JSON.stringify([scope.expectedAccountSessionId, identityUrl]),
+            requireCurrent: requireCurrentRefreshScope,
+            // An API URL change alone leaves the sign-in that would be logged out unchanged.
+            isActiveSessionCurrent: () => !activeSessionChanged && !refreshScopeChanged,
+          }
+        : undefined;
+      const loadScopedToken =
+        scope == null
+          ? undefined
+          : async (userId: UserId) => {
+              const token = await this.tokenService.getAccessToken(userId);
+              requireCurrentScope();
+              if (refreshScope != null && (await this.tokenService.tokenNeedsRefresh(userId))) {
+                requireCurrentScope();
+                const renewedToken = await this.refreshToken(userId, refreshScope);
+                requireCurrentScope();
+                return renewedToken;
+              }
+              return token;
+            };
+
+      const fetchResponse = async (): Promise<Response> => {
+        requireCurrentScope();
+        const request = await this.buildRequest(
+          method,
+          userIdMakingRequest,
+          environment,
+          hasResponse,
+          body,
+          alterHeaders,
+          loadScopedToken,
+        );
+        return this.fetchInScope(
+          requestUrl,
+          request,
+          scope == null ? undefined : requireCurrentScope,
+        );
+      };
+
+      let response = await fetchResponse();
+
+      // First, check to see if we were making an authenticated request and received an Unauthorized (401)
+      // response.  This could mean that we attempted to make a request with an expired access token.
+      // If so, attempt to refresh the token and try again.
+      if (
+        (scope == null || scope.renewExpiredToken) &&
+        hasResponse &&
+        userIdMakingRequest != null &&
+        response.status === HttpStatusCode.Unauthorized
+      ) {
+        this.logService.warning(
+          "Unauthorized response received for request to " + path + ". Attempting request again.",
+        );
+        response = await fetchResponse();
+      }
+
+      // At this point we are processing either the initial response or the response for the retry with the refreshed
+      // access token.
+      const responseType = response.headers.get("content-type");
+      const responseIsJson =
+        responseType != null && responseType.indexOf("application/json") !== -1;
+      const responseIsCsv = responseType != null && responseType.indexOf("text/csv") !== -1;
+      const responseIsBlob =
+        responseType != null && responseType.indexOf("application/octet-stream") !== -1;
+      const responseIsSuccess =
+        response.status === HttpStatusCode.Ok || response.status === HttpStatusCode.Created;
+      if (hasResponse && responseIsSuccess && responseIsJson) {
+        const responseJson = await response.json();
+        requireCurrentScope();
+        return responseJson;
+      } else if (hasResponse && responseIsSuccess && responseIsCsv) {
+        return await response.text();
+      } else if (hasResponse && responseIsSuccess && responseIsBlob) {
+        const disposition = response.headers.get("Content-Disposition") ?? "";
+        const match = disposition.match(/filename[^;=\n]*=((['"]).*?\2|[^;\n]*)/);
+        const fileName = match ? match[1].replace(/['"]/g, "") : "download";
+        const blob = await response.blob();
+        return { blob, fileName };
+      } else if (!responseIsSuccess && response.status !== HttpStatusCode.NoContent) {
+        const error = await this.handleApiRequestError(
+          response,
+          scope == null && userIdMakingRequest != null,
+        );
+        return Promise.reject(error);
+      }
+    } finally {
+      scopeWatcher.unsubscribe();
     }
+  }
+
+  private async fetchInScope(
+    url: string,
+    requestInit: RequestInit,
+    requireCurrent?: () => void,
+  ): Promise<Response> {
+    if (requireCurrent == null) {
+      return this.fetch(this.httpOperations.createRequest(url, requestInit));
+    }
+
+    requireCurrent();
+    const request = this.httpOperations.createRequest(url, { ...requestInit, redirect: "error" });
+    const destination = new URL(url).href;
+    const response = await this.fetch(request, (outgoing) => {
+      requireCurrent();
+      if (outgoing.url !== destination || outgoing.redirect !== "error") {
+        throw new Error("The scoped API request destination or redirect policy changed.");
+      }
+    });
+    requireCurrent();
+    return response;
   }
 
   private buildSafeApiRequestUrl(apiUrl: string, path: string): string {
@@ -1549,12 +1784,14 @@ export class ApiService implements ApiServiceAbstraction {
     hasResponse: boolean,
     body: string,
     alterHeaders?: (headers: Headers) => void,
+    loadScopedToken?: (userId: UserId) => Promise<string | null>,
   ): Promise<RequestInit> {
     const [requestHeaders, requestBody] = await this.buildHeadersAndBody(
       userForAccessToken,
       hasResponse,
       body,
       alterHeaders,
+      loadScopedToken,
     );
 
     const requestInit: RequestInit = {
@@ -1573,6 +1810,7 @@ export class ApiService implements ApiServiceAbstraction {
     hasResponse: boolean,
     body: any,
     alterHeaders: (headers: Headers) => void,
+    loadScopedToken?: (userId: UserId) => Promise<string | null>,
   ): Promise<[Headers, any]> {
     let requestBody: any = null;
     const headers = new Headers({
@@ -1592,7 +1830,12 @@ export class ApiService implements ApiServiceAbstraction {
       alterHeaders(headers);
     }
     if (userForAccessToken != null) {
-      const authHeader = await this.getActiveBearerToken(userForAccessToken);
+      const authHeader = await (loadScopedToken != null
+        ? loadScopedToken(userForAccessToken)
+        : this.getActiveBearerToken(userForAccessToken));
+      if (loadScopedToken != null && Utils.isNullOrWhitespace(authHeader)) {
+        throw new Error("The scoped API request has no access token.");
+      }
       headers.set("Authorization", "Bearer " + authHeader);
     } else {
       // For unauthenticated requests, we need to tell the server what the device is for flag targeting,
@@ -1654,13 +1897,20 @@ export class ApiService implements ApiServiceAbstraction {
    * @param response The response from the token refresh request.
    * @returns An ErrorResponse with a message based on the response status.
    */
-  private async handleTokenRefreshRequestError(response: Response): Promise<ErrorResponse> {
+  private async handleTokenRefreshRequestError(
+    response: Response,
+    shouldLogout: () => boolean = () => true,
+  ): Promise<ErrorResponse> {
     const responseJson = await this.getJsonResponse(response);
 
     // IdentityServer will return an invalid_grant response if the refresh token has expired.
     // This means that the user's session has expired, and they need to log out.
     // We issue the logoutCallback() to log the user out through messaging.
-    if (response.status === HttpStatusCode.BadRequest && responseJson?.error === "invalid_grant") {
+    if (
+      response.status === HttpStatusCode.BadRequest &&
+      responseJson?.error === "invalid_grant" &&
+      shouldLogout()
+    ) {
       await this.logoutCallback("sessionExpired");
     }
 

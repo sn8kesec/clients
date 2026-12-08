@@ -138,7 +138,11 @@ export abstract class EnvironmentService {
    * @param userId - The user id to set the cloud web vault app URL for. If null or undefined the global environment is set.
    * @param region - The region of the cloud web vault app.
    */
-  abstract setCloudRegion(userId: UserId | null, region: Region): Promise<void>;
+  abstract setCloudRegion(
+    userId: UserId | null,
+    region: Region,
+    shouldUpdate?: () => boolean,
+  ): Promise<void>;
 
   /**
    * Get the environment from state. Useful if you need to get the environment for another user.

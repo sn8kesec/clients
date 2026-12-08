@@ -12,6 +12,10 @@ import { Region } from "../environment.service";
 
 import { ServerConfig } from "./server-config";
 
+export type FeatureFlagValues<Flag extends FeatureFlag> = {
+  [Key in Flag]: FeatureFlagValueType<Key>;
+};
+
 export abstract class ConfigService {
   /** The server config of the currently active user */
   serverConfig$: Observable<ServerConfig | null>;
@@ -31,6 +35,16 @@ export abstract class ConfigService {
    * @returns An observable that emits the value of the feature flag, updates as the server config changes
    */
   getFeatureFlag$: <Flag extends FeatureFlag>(key: Flag) => Observable<FeatureFlagValueType<Flag>>;
+
+  /**
+   * Observes a set of flags from one live response for the given unlocked active user.
+   * After the refresh window or a fetch failure, uses the last live config for the account
+   * and API URL or cached config for that API URL. Emits null while the decision is unavailable.
+   */
+  abstract getActiveUserFeatureFlags$<Flag extends FeatureFlag>(
+    keys: readonly Flag[],
+    userId: UserId,
+  ): Observable<FeatureFlagValues<Flag> | null>;
 
   /**
    * Retrieves the cached feature flag value for a give user. This will NOT call to the server to get

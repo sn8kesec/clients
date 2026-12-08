@@ -1,23 +1,34 @@
 import {
+  catchError,
   combineLatest,
+  connect,
+  defer,
   distinctUntilChanged,
+  EMPTY,
+  exhaustMap,
+  filter,
   firstValueFrom,
   map,
-  mergeWith,
-  NEVER,
+  merge,
   Observable,
   of,
   ReplaySubject,
+  scan,
   share,
-  Subject,
+  shareReplay,
+  startWith,
   switchMap,
+  take,
+  takeUntil,
   tap,
   timer,
+  withLatestFrom,
 } from "rxjs";
 import { SemVer } from "semver";
 
 import { ServerCommunicationConfig } from "@bitwarden/sdk-internal";
 
+import { AccountService } from "../../../auth/abstractions/account.service";
 import { AuthService } from "../../../auth/abstractions/auth.service";
 import { AuthenticationStatus } from "../../../auth/enums/authentication-status";
 import {
@@ -28,7 +39,7 @@ import {
 } from "../../../enums/feature-flag.enum";
 import { UserId } from "../../../types/guid";
 import { ConfigApiServiceAbstraction } from "../../abstractions/config/config-api.service.abstraction";
-import { ConfigService } from "../../abstractions/config/config.service";
+import { ConfigService, FeatureFlagValues } from "../../abstractions/config/config.service";
 import { ServerConfig } from "../../abstractions/config/server-config";
 import { Environment, EnvironmentService, Region } from "../../abstractions/environment.service";
 import { LogService } from "../../abstractions/log.service";
@@ -77,12 +88,22 @@ export function toSdkFeatureFlags(config: ServerConfig | null): Map<string, bool
 }
 
 const environmentComparer = (previous: Environment, current: Environment) => {
-  return previous.getApiUrl() === current.getApiUrl();
+  return (
+    previous.getApiUrl() === current.getApiUrl() &&
+    previous.getIdentityUrl() === current.getIdentityUrl()
+  );
 };
+
+function newestRequestConfig(latest: ServerConfig | null, candidate: ServerConfig | null) {
+  return candidate?.requestStartedAt != null &&
+    (latest?.requestStartedAt == null || candidate.requestStartedAt > latest.requestStartedAt)
+    ? candidate
+    : latest;
+}
 
 // FIXME: currently we are limited to api requests for active users. Update to accept a UserId and APIUrl once ApiService supports it.
 export class DefaultConfigService implements ConfigService {
-  private failedFetchFallbackSubject = new Subject<ServerConfig | null>();
+  private lastRequestStartedAt = 0;
   private serverCommunicationConfigSubject = new ReplaySubject<ServerCommunicationConfig>(1);
 
   serverConfig$: Observable<ServerConfig | null>;
@@ -91,6 +112,14 @@ export class DefaultConfigService implements ConfigService {
   serverSettings$: Observable<ServerSettings>;
 
   cloudRegion$: Observable<Region>;
+
+  // A legacy write can land out of order, even after an account switch.
+  private readonly lastRolloutConfig = new Map<UserId, Map<ApiUrl, ServerConfig>>();
+  private readonly lastGlobalRolloutConfig = new Map<ApiUrl, ServerConfig>();
+  private readonly activeUserRollout$: Observable<{
+    userId: UserId;
+    config: ServerConfig;
+  } | null>;
 
   private featureFlagOverrides$: Observable<Partial<
     Record<FeatureFlag, AllowedFeatureFlagTypes>
@@ -103,76 +132,39 @@ export class DefaultConfigService implements ConfigService {
     private stateProvider: StateProvider,
     private authService: AuthService,
     private sdkService: SdkService,
+    private accountService: AccountService,
   ) {
     const globalConfig$ = this.environmentService.globalEnvironment$.pipe(
       distinctUntilChanged(environmentComparer),
-      switchMap((environment) =>
-        this.globalConfigFor$(environment.getApiUrl()).pipe(
-          map((config) => {
-            return [config, null as UserId | null, environment, config] as const;
-          }),
-        ),
-      ),
+      switchMap((environment) => this.legacyConfigForScope$(environment, null)),
     );
 
     this.serverConfig$ = this.stateProvider.activeUserId$.pipe(
       distinctUntilChanged(),
       switchMap((userId) => {
         if (userId == null) {
-          // Global
           return globalConfig$;
         }
 
         return this.authService.authStatusFor$(userId).pipe(
           map((authStatus) => authStatus === AuthenticationStatus.Unlocked),
           distinctUntilChanged(),
-          switchMap((isUnlocked) => {
-            if (!isUnlocked) {
-              return globalConfig$;
-            }
-
-            return combineLatest([
-              this.environmentService
-                .getEnvironment$(userId)
-                .pipe(distinctUntilChanged(environmentComparer)),
-              this.userConfigFor$(userId),
-            ]).pipe(
-              switchMap(([environment, config]) => {
-                if (config == null) {
-                  // If the user doesn't have any config yet, use the global config for that url as the fallback
-                  return this.globalConfigFor$(environment.getApiUrl()).pipe(
-                    map(
-                      (globalConfig) =>
-                        [null as ServerConfig | null, userId, environment, globalConfig] as const,
-                    ),
-                  );
-                }
-
-                return of([config, userId, environment, config] as const);
-              }),
-            );
-          }),
+          switchMap((isUnlocked) =>
+            isUnlocked
+              ? combineLatest([
+                  this.environmentService
+                    .getEnvironment$(userId)
+                    .pipe(distinctUntilChanged(environmentComparer)),
+                  this.accountSessionId$(userId),
+                ]).pipe(
+                  switchMap(([environment, sessionId]) =>
+                    this.legacyConfigForScope$(environment, userId, sessionId),
+                  ),
+                )
+              : globalConfig$,
+          ),
         );
       }),
-      tap(async (rec) => {
-        const [existingConfig, userId, environment, fallbackConfig] = rec;
-        // Grab new config if older retrieval interval
-        if (!existingConfig || this.olderThanRetrievalInterval(existingConfig.utcDate)) {
-          await this.renewConfig(existingConfig, userId, environment, fallbackConfig);
-        }
-      }),
-      switchMap(([existingConfig]) => {
-        // If we needed to fetch, stop this emit, we'll get a new one after update
-        // This is split up with the above tap because we need to return an observable from a failed promise,
-        // which isn't very doable since promises are converted to observables in switchMap
-        if (!existingConfig || this.olderThanRetrievalInterval(existingConfig.utcDate)) {
-          return NEVER;
-        }
-        return of(existingConfig);
-      }),
-      tap((config) => void this.gateLogRecorder(config)),
-      // If fetch fails, we'll emit on this subject to fallback to the existing config
-      mergeWith(this.failedFetchFallbackSubject),
       share({ connector: () => new ReplaySubject(1), resetOnRefCountZero: () => timer(1000) }),
     );
 
@@ -185,6 +177,45 @@ export class DefaultConfigService implements ConfigService {
     );
 
     this.featureFlagOverrides$ = this.stateProvider.getGlobal(GLOBAL_FEATURE_FLAG_OVERRIDES).state$;
+
+    this.activeUserRollout$ = this.stateProvider.activeUserId$.pipe(
+      distinctUntilChanged(),
+      switchMap((userId) => {
+        if (userId == null) {
+          return of(null);
+        }
+        return defer(() => this.authService.authStatusFor$(userId)).pipe(
+          map((status) => status === AuthenticationStatus.Unlocked),
+          distinctUntilChanged(),
+          switchMap((unlocked) =>
+            unlocked
+              ? combineLatest([
+                  this.environmentService
+                    .getEnvironment$(userId)
+                    .pipe(distinctUntilChanged(environmentComparer)),
+                  this.accountSessionId$(userId),
+                ]).pipe(
+                  switchMap(([environment, sessionId]) =>
+                    timer(RETRIEVAL_INTERVAL, RETRIEVAL_INTERVAL).pipe(
+                      startWith(0),
+                      switchMap(() =>
+                        this.readRolloutConfig$(userId, environment.getApiUrl(), sessionId).pipe(
+                          map((config) => (config == null ? null : { userId, config })),
+                          startWith(null),
+                        ),
+                      ),
+                    ),
+                  ),
+                )
+              : of(null),
+          ),
+          // A failure for one account must not stop observation of later accounts.
+          catchError(() => of(null)),
+          startWith(null),
+        );
+      }),
+      shareReplay({ bufferSize: 1, refCount: true }),
+    );
   }
 
   getFeatureFlag$<Flag extends FeatureFlag>(key: Flag) {
@@ -193,6 +224,149 @@ export class DefaultConfigService implements ConfigService {
       // Config refreshes re-emit unchanged flags; consumers would restart their work each time.
       distinctUntilChanged(),
     );
+  }
+
+  getActiveUserFeatureFlags$<Flag extends FeatureFlag>(keys: readonly Flag[], userId: UserId) {
+    if (userId == null) {
+      return of(null);
+    }
+    return combineLatest([this.activeUserRollout$, this.featureFlagOverrides$]).pipe(
+      map(([result, overrides]) => {
+        if (result?.userId !== userId) {
+          return null;
+        }
+        return Object.fromEntries(
+          keys.map((key) => [key, this.resolveFlag(result.config, overrides, key)]),
+        ) as FeatureFlagValues<Flag>;
+      }),
+      distinctUntilChanged(
+        (previous, current) =>
+          previous === current ||
+          (previous != null &&
+            current != null &&
+            keys.every((key) => previous[key] === current[key])),
+      ),
+    );
+  }
+
+  private accountSessionId$(userId: UserId): Observable<string | undefined> {
+    return this.accountService.accounts$.pipe(
+      map((accounts) => accounts[userId]?.sessionId),
+      distinctUntilChanged(),
+    );
+  }
+
+  private readRolloutConfig$(
+    userId: UserId,
+    apiUrl: string,
+    sessionId: string | undefined,
+  ): Observable<ServerConfig | null> {
+    const response$ = defer(async () => {
+      const requestStartedAt = this.nextRequestStartedAt();
+      const response = await this.configApiService.get(userId, apiUrl, sessionId);
+      return new ServerConfig(new ServerConfigData(response), apiUrl, sessionId, requestStartedAt);
+    }).pipe(
+      map((config) => this.rememberRolloutConfig(userId, apiUrl, config)),
+      catchError(() => of(null)),
+      shareReplay({ bufferSize: 1, refCount: true }),
+    );
+    const success$ = response$.pipe(filter((config) => config != null));
+    const previous = this.lastRolloutConfig.get(userId)?.get(apiUrl);
+    const previousForSession =
+      previous != null && previous.requestAccountSessionId === sessionId ? previous : null;
+    // A delayed write can appear after a newer config. Keep the newest request observed.
+    const fallback$ = defer(() => this.userConfigFor$(userId)).pipe(
+      map((config) =>
+        sessionId != null &&
+        config?.requestApiUrl === apiUrl &&
+        config.requestAccountSessionId === sessionId &&
+        this.hasIssuableRequestStart(config)
+          ? config
+          : null,
+      ),
+      catchError(() => of(null)),
+      scan(newestRequestConfig, previousForSession),
+      distinctUntilChanged(),
+      tap((config) => {
+        if (config != null) {
+          this.rememberRolloutConfig(userId, apiUrl, config);
+        }
+      }),
+      switchMap((config) =>
+        config != null
+          ? of(config)
+          : this.globalConfigFor$(apiUrl).pipe(
+              map((globalConfig) =>
+                globalConfig?.requestApiUrl === apiUrl && this.hasIssuableRequestStart(globalConfig)
+                  ? globalConfig
+                  : null,
+              ),
+              catchError(() => of(null)),
+              scan(newestRequestConfig, this.lastGlobalRolloutConfig.get(apiUrl) ?? null),
+              tap((globalConfig) => {
+                if (globalConfig != null) {
+                  this.lastGlobalRolloutConfig.set(apiUrl, globalConfig);
+                }
+              }),
+            ),
+      ),
+    );
+    const fallbackReady$ = merge(
+      timer(SLOW_EMISSION_GUARD),
+      response$.pipe(filter((config) => config == null)),
+    ).pipe(take(1));
+    return merge(
+      combineLatest([fallback$, fallbackReady$]).pipe(
+        map(([config]) => config),
+        distinctUntilChanged(),
+        takeUntil(success$),
+      ),
+      success$,
+    );
+  }
+
+  private nextRequestStartedAt(): number {
+    this.lastRequestStartedAt = Math.max(Date.now(), this.lastRequestStartedAt + 1);
+    return this.lastRequestStartedAt;
+  }
+
+  // A persisted stamp later than any this instance could issue (for example after the clock moved
+  // back across a restart) would otherwise outrank every fresh response.
+  private hasIssuableRequestStart(config: ServerConfig): boolean {
+    return (
+      config.requestStartedAt == null ||
+      config.requestStartedAt <= Math.max(Date.now(), this.lastRequestStartedAt)
+    );
+  }
+
+  private rememberRolloutConfig(
+    userId: UserId,
+    apiUrl: ApiUrl,
+    config: ServerConfig,
+  ): ServerConfig {
+    const configs = this.lastRolloutConfig.get(userId);
+    if (configs != null) {
+      const previous = configs.get(apiUrl);
+      const newest =
+        previous?.requestAccountSessionId === config.requestAccountSessionId
+          ? newestRequestConfig(previous ?? null, config)
+          : config;
+      configs.set(apiUrl, newest);
+      return newest;
+    }
+
+    this.lastRolloutConfig.set(userId, new Map([[apiUrl, config]]));
+    // Keep observing logout after this account or the rollout reader loses its last subscriber.
+    defer(() => this.authService.authStatusFor$(userId))
+      .pipe(
+        filter((status) => status === AuthenticationStatus.LoggedOut),
+        take(1),
+      )
+      .subscribe({
+        complete: () => this.lastRolloutConfig.delete(userId),
+        error: () => this.lastRolloutConfig.delete(userId),
+      });
+    return config;
   }
 
   userCachedFeatureFlag$<Flag extends FeatureFlag>(key: Flag, userId: UserId) {
@@ -254,53 +428,148 @@ export class DefaultConfigService implements ConfigService {
     }
   }
 
-  // Updates the on-disk configuration with a newly retrieved configuration
-  private async renewConfig(
+  private legacyConfigForScope$(
+    environment: Environment,
+    userId: UserId | null,
+    sessionId?: string,
+  ): Observable<ServerConfig | null> {
+    const globalConfig$ = this.globalConfigFor$(environment.getApiUrl());
+    const configs$ =
+      userId == null
+        ? globalConfig$.pipe(map((config) => ({ config, fallback: config })))
+        : this.userConfigFor$(userId).pipe(
+            map((config) =>
+              (config?.requestApiUrl != null && config.requestApiUrl !== environment.getApiUrl()) ||
+              (config?.requestAccountSessionId != null &&
+                config.requestAccountSessionId !== sessionId)
+                ? null
+                : config,
+            ),
+            switchMap((config) =>
+              config == null
+                ? globalConfig$.pipe(map((fallback) => ({ config, fallback })))
+                : of({ config, fallback: config }),
+            ),
+          );
+
+    const needsRefresh = (config: ServerConfig | null): boolean =>
+      config == null || this.olderThanRetrievalInterval(config.utcDate);
+
+    // Keep an in-flight renewal when cache state changes within the same request scope.
+    return configs$.pipe(
+      connect(
+        (shared$) =>
+          merge(
+            shared$.pipe(
+              map(({ config }) => config),
+              filter((config) => !needsRefresh(config)),
+              tap((config) => void this.gateLogRecorder(config)),
+            ),
+            shared$.pipe(
+              exhaustMap(({ config }) =>
+                needsRefresh(config)
+                  ? this.renewConfig$(config, userId, environment, sessionId).pipe(
+                      withLatestFrom(shared$),
+                      filter(([, current]) => needsRefresh(current.config)),
+                      map(([, current]) => current.fallback),
+                    )
+                  : EMPTY,
+              ),
+            ),
+          ),
+        { connector: () => new ReplaySubject(1) },
+      ),
+    );
+  }
+
+  // Keep the timeout and error fallback in the subscription for this account and environment.
+  private renewConfig$(
     existingConfig: ServerConfig | null,
     userId: UserId | null,
     environment: Environment,
-    fallbackConfig: ServerConfig | null,
-  ): Promise<void> {
-    try {
-      // Feature flags often have a big impact on user experience, lets ensure we return some value
-      // somewhat quickly even though it may not be accurate, we won't cancel the HTTP request
-      // though so that hopefully it can have finished and hydrated a more accurate value.
+    sessionId: string | undefined,
+  ): Observable<void> {
+    return new Observable((subscriber) => {
+      const renewal = new AbortController();
       const handle = setTimeout(() => {
         this.logService.info("Environment did not respond in time, emitting previous config.");
-        this.failedFetchFallbackSubject.next(fallbackConfig);
+        subscriber.next();
       }, SLOW_EMISSION_GUARD);
-      const response = await this.configApiService.get(userId);
-      clearTimeout(handle);
-      const newConfig = new ServerConfig(new ServerConfigData(response));
 
-      this.parseBootstrapConfig(response);
+      const renew = async () => {
+        try {
+          const requestStartedAt = this.nextRequestStartedAt();
+          const apiUrl = environment.getApiUrl();
+          const response = await this.configApiService.get(userId, apiUrl, sessionId, {
+            signal: renewal.signal,
+            identityUrl: environment.getIdentityUrl(),
+          });
+          clearTimeout(handle);
+          if (subscriber.closed) {
+            return;
+          }
+          const newConfig = new ServerConfig(
+            new ServerConfigData(response),
+            apiUrl,
+            sessionId,
+            requestStartedAt,
+          );
 
-      // Update the environment region
-      if (
-        newConfig?.environment?.cloudRegion != null &&
-        existingConfig?.environment?.cloudRegion != newConfig.environment.cloudRegion
-      ) {
-        // Null userId sets global, otherwise sets to the given user
-        await this.environmentService.setCloudRegion(userId, newConfig?.environment?.cloudRegion);
-      }
+          this.parseBootstrapConfig(response);
 
-      if (userId == null) {
-        // update global state with new pulled config
-        await this.stateProvider.getGlobal(GLOBAL_SERVER_CONFIGURATIONS).update((configs) => {
-          return { ...configs, [environment.getApiUrl()]: newConfig };
-        });
-      } else {
-        // The SDK client must hold the new flags before anything observing the stored config reacts.
-        await this.sdkService.setFlags(userId, toSdkFeatureFlags(newConfig));
-        // update state with new pulled config
-        await this.stateProvider.setUserState(USER_SERVER_CONFIG, newConfig, userId);
-      }
-    } catch (e) {
-      // mutate error to be handled by catchError
-      this.logService.error(`Unable to fetch ServerConfig from ${environment.getApiUrl()}`, e);
-      // Emit the existing config
-      this.failedFetchFallbackSubject.next(fallbackConfig);
-    }
+          // Update the environment region
+          if (
+            newConfig?.environment?.cloudRegion != null &&
+            existingConfig?.environment?.cloudRegion != newConfig.environment.cloudRegion
+          ) {
+            // Null userId sets global, otherwise sets to the given user
+            await this.environmentService.setCloudRegion(
+              userId,
+              newConfig?.environment?.cloudRegion,
+              () => !subscriber.closed,
+            );
+          }
+
+          if (subscriber.closed) {
+            return;
+          }
+          if (userId == null) {
+            // update global state with new pulled config
+            await this.stateProvider.getGlobal(GLOBAL_SERVER_CONFIGURATIONS).update(
+              (configs) => {
+                return { ...configs, [apiUrl]: newConfig };
+              },
+              {
+                shouldUpdate: () => !subscriber.closed,
+              },
+            );
+          } else {
+            // The SDK client must hold the new flags before anything observing the stored config reacts.
+            await this.sdkService.setFlags(userId, toSdkFeatureFlags(newConfig));
+            if (subscriber.closed) {
+              return;
+            }
+            // update state with new pulled config
+            await this.stateProvider.getUser(userId, USER_SERVER_CONFIG).update(() => newConfig, {
+              shouldUpdate: () => !subscriber.closed,
+            });
+          }
+        } catch (error) {
+          this.logService.error(
+            `Unable to fetch ServerConfig from ${environment.getApiUrl()}`,
+            error,
+          );
+          subscriber.next();
+        } finally {
+          subscriber.complete();
+        }
+      };
+      void renew();
+      return () => {
+        renewal.abort();
+        clearTimeout(handle);
+      };
+    });
   }
 
   private globalConfigFor$(apiUrl: string): Observable<ServerConfig | null> {
