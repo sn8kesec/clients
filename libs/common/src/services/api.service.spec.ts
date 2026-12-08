@@ -726,11 +726,65 @@ describe("ApiService", () => {
         } else {
           expect(logoutCallback).toHaveBeenCalledTimes(1);
           expect(logoutCallback).toHaveBeenCalledWith("sessionExpired");
-          // Later callers cannot join a refresh whose logout decision is already made.
-          expect(sharedRefreshOpenAtLogout).toEqual([false]);
+          // Callers that arrive while the accepted logout runs share it instead of starting another.
+          expect(sharedRefreshOpenAtLogout).toEqual([true]);
         }
       },
     );
+
+    it("shares an accepted invalid_grant logout with an ordinary request that arrives during it", async () => {
+      const account = { id: testActiveUser, ...mockAccountInfoWith({ sessionId: "original" }) };
+      accountService.accounts$ = new BehaviorSubject({ [testActiveUser]: account });
+      accountService.activeAccount$ = new BehaviorSubject(account);
+      const url = "https://config.example.com";
+      const identityUrl = "https://identity.example.com";
+      environmentService.getEnvironment$.mockReturnValue(
+        of({
+          getApiUrl: () => url,
+          getIdentityUrl: () => identityUrl,
+        } satisfies Partial<Environment> as Environment),
+      );
+      tokenService.getAccessToken.mockResolvedValue("expired");
+      tokenService.tokenNeedsRefresh.mockResolvedValue(true);
+      tokenService.getRefreshToken.mockResolvedValue("fixture_refresh");
+      tokenService.decodeAccessToken.mockResolvedValue({ client_id: "desktop" } as any);
+      let markTokenDispatched: () => void;
+      const tokenDispatched = new Promise<void>((resolve) => (markTokenDispatched = resolve));
+      let resolveTokenResponse: (response: Response) => void;
+      const tokenResponse = new Promise<Response>((resolve) => (resolveTokenResponse = resolve));
+      const fetch = jest.fn<Promise<Response>, [Request]>().mockImplementation(() => {
+        markTokenDispatched();
+        return tokenResponse;
+      });
+      sut.nativeFetch = fetch;
+
+      let lateRequest: Promise<unknown>;
+      const configPromise = sut.send("GET", "/config", null, testActiveUser, true, {
+        expectedApiUrl: url,
+        expectedIdentityUrl: identityUrl,
+        expectedAccountSessionId: account.sessionId,
+        renewExpiredToken: true,
+      });
+      await tokenDispatched;
+      const apiPromise = sut.send("GET", "/accounts/profile", null, testActiveUser, true);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      logoutCallback.mockImplementation(async () => {
+        lateRequest = sut.send("GET", "/sync", null, testActiveUser, true).catch((e) => e);
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+      resolveTokenResponse({
+        status: 400,
+        headers: new Headers({ "content-type": "application/json" }),
+        json: async () => ({ error: "invalid_grant" }),
+      } as Response);
+
+      await expect(configPromise).rejects.toMatchObject({ statusCode: 400 });
+      await expect(apiPromise).rejects.toMatchObject({ statusCode: 400 });
+      await expect(lateRequest).resolves.toMatchObject({ statusCode: 400 });
+
+      expect(fetch).toHaveBeenCalledTimes(1);
+      expect(logoutCallback).toHaveBeenCalledTimes(1);
+    });
 
     it("lets an ordinary request after a scoped-only invalid_grant run its own refresh and logout", async () => {
       const account = { id: testActiveUser, ...mockAccountInfoWith({ sessionId: "original" }) };

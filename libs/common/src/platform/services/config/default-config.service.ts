@@ -279,7 +279,8 @@ export class DefaultConfigService implements ConfigService {
       map((config) =>
         sessionId != null &&
         config?.requestApiUrl === apiUrl &&
-        config.requestAccountSessionId === sessionId
+        config.requestAccountSessionId === sessionId &&
+        this.hasIssuableRequestStart(config)
           ? config
           : null,
       ),
@@ -295,7 +296,11 @@ export class DefaultConfigService implements ConfigService {
         config != null
           ? of(config)
           : this.globalConfigFor$(apiUrl).pipe(
-              map((globalConfig) => (globalConfig?.requestApiUrl === apiUrl ? globalConfig : null)),
+              map((globalConfig) =>
+                globalConfig?.requestApiUrl === apiUrl && this.hasIssuableRequestStart(globalConfig)
+                  ? globalConfig
+                  : null,
+              ),
               catchError(() => of(null)),
               scan(newestRequestConfig, this.lastGlobalRolloutConfig.get(apiUrl) ?? null),
               tap((globalConfig) => {
@@ -323,6 +328,15 @@ export class DefaultConfigService implements ConfigService {
   private nextRequestStartedAt(): number {
     this.lastRequestStartedAt = Math.max(Date.now(), this.lastRequestStartedAt + 1);
     return this.lastRequestStartedAt;
+  }
+
+  // A persisted stamp later than any this instance could issue (for example after the clock moved
+  // back across a restart) would otherwise outrank every fresh response.
+  private hasIssuableRequestStart(config: ServerConfig): boolean {
+    return (
+      config.requestStartedAt == null ||
+      config.requestStartedAt <= Math.max(Date.now(), this.lastRequestStartedAt)
+    );
   }
 
   private rememberRolloutConfig(

@@ -1358,10 +1358,14 @@ export class ApiService implements ApiServiceAbstraction {
         this.refreshTokenPromise.delete(userId);
       }
     };
-    // A caller that arrives after the logout decision starts its own refresh and error handling.
+    // Callers keep joining while an accepted logout runs. A suppressed logout closes the renewal,
+    // so a later caller runs its own renewal and error handling.
     entry.promise = this.internalRefreshToken(userId, scope, () => {
-      closeToJoiners();
-      return entry.hasUnscopedCaller;
+      const logout = entry.hasUnscopedCaller && (scope == null || scope.isActiveSessionCurrent());
+      if (!logout) {
+        closeToJoiners();
+      }
+      return logout;
     });
     this.refreshTokenPromise.set(userId, entry);
     try {
@@ -1374,11 +1378,11 @@ export class ApiService implements ApiServiceAbstraction {
   private async internalRefreshToken(
     userId: UserId,
     scope?: ScopedTokenRefresh,
-    hasUnscopedCaller: () => boolean = () => scope == null,
+    decideLogout: () => boolean = () => true,
   ): Promise<string> {
     const refreshToken = await this.tokenService.getRefreshToken(userId);
     if (refreshToken != null && refreshToken !== "") {
-      return await this.refreshAccessToken(userId, scope, hasUnscopedCaller);
+      return await this.refreshAccessToken(userId, scope, decideLogout);
     }
 
     const clientId = await this.tokenService.getClientId(userId);
@@ -1387,7 +1391,7 @@ export class ApiService implements ApiServiceAbstraction {
       return await this.refreshApiToken(userId, scope);
     }
 
-    if (scope == null || (hasUnscopedCaller() && scope.isActiveSessionCurrent())) {
+    if (scope == null || decideLogout()) {
       this.refreshAccessTokenErrorCallback();
     }
 
@@ -1397,7 +1401,7 @@ export class ApiService implements ApiServiceAbstraction {
   private async refreshAccessToken(
     userId: UserId,
     scope?: ScopedTokenRefresh,
-    hasUnscopedCaller: () => boolean = () => scope == null,
+    decideLogout: () => boolean = () => true,
   ): Promise<string> {
     const refreshToken = await this.tokenService.getRefreshToken(userId);
     if (refreshToken == null || refreshToken === "") {
@@ -1465,7 +1469,7 @@ export class ApiService implements ApiServiceAbstraction {
     } else {
       const error = await this.handleTokenRefreshRequestError(
         response,
-        () => scope == null || (hasUnscopedCaller() && scope.isActiveSessionCurrent()),
+        () => scope == null || decideLogout(),
       );
       return Promise.reject(error);
     }

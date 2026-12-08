@@ -1009,12 +1009,17 @@ export class TokenService implements TokenServiceAbstraction {
     }
 
     await this.writeTokens(userId, async () => {
-      await Promise.all([
+      // Hold the write queue until every clear settles, so a later sign-in cannot interleave.
+      const results = await Promise.allSettled([
         this.clearAccessTokenForUser(userId),
         this.clearRefreshToken(userId),
         this.clearClientId(userId),
         this.clearClientSecret(userId),
       ]);
+      const failure = results.find((result) => result.status === "rejected");
+      if (failure != null) {
+        throw failure.reason;
+      }
     });
   }
 

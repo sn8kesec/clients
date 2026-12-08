@@ -525,6 +525,26 @@ describe("ConfigService", () => {
       },
     );
 
+    it("ignores a persisted approval stamped later than the current clock", async () => {
+      // A clock moved back across a restart leaves the cached stamp in the future.
+      userState.nextState(savedRollout(true, Date.now() + RETRIEVAL_INTERVAL));
+      configApiService.get.mockImplementation(
+        () =>
+          new Promise((resolve) =>
+            setTimeout(() => resolve(response(false)), SLOW_EMISSION_GUARD + 1),
+          ),
+      );
+      const value = observeRollout(userId);
+
+      await jest.advanceTimersByTimeAsync(SLOW_EMISSION_GUARD);
+      expect(value.emissions).not.toContain(true);
+      await jest.advanceTimersByTimeAsync(1);
+
+      expect(value.emissions.at(-1)).toBe(false);
+      expect(value.emissions).not.toContain(true);
+      value.unsubscribe();
+    });
+
     it("ignores an earlier activation's response and late cache write after switching away and back", async () => {
       userState.nextState(savedRollout(true));
       configApiService.get

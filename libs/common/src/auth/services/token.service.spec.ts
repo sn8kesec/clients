@@ -2820,6 +2820,40 @@ describe("TokenService", () => {
       // Assert
       await expect(result).rejects.toThrow("User id not found. Cannot clear tokens.");
     });
+
+    it("holds later token writes until every clear settles when one clear fails", async () => {
+      const userId = "userId" as UserId;
+      const events: string[] = [];
+      let finishRefreshClear: () => void;
+      (tokenService as any).clearAccessTokenForUser = jest
+        .fn()
+        .mockRejectedValue(new Error("clear failed"));
+      (tokenService as any).clearRefreshToken = jest.fn(
+        () =>
+          new Promise<void>((resolve) => {
+            finishRefreshClear = () => {
+              events.push("refresh cleared");
+              resolve();
+            };
+          }),
+      );
+      (tokenService as any).clearClientId = jest.fn();
+      (tokenService as any).clearClientSecret = jest.fn();
+
+      const clearing = tokenService.clearTokens(userId);
+      const clearingResult = clearing.catch((error: Error) => error);
+      const nextWrite = (tokenService as any).writeTokens(userId, async () => {
+        events.push("next write");
+      });
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(events).toEqual([]);
+
+      finishRefreshClear();
+      await nextWrite;
+
+      expect(events).toEqual(["refresh cleared", "next write"]);
+      expect(await clearingResult).toEqual(new Error("clear failed"));
+    });
   });
 
   describe("cleanupTokenStorage", () => {
