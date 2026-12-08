@@ -173,6 +173,7 @@ describe("ConfigService", () => {
             expect(actual).toEqual({
               ...newConfig,
               requestStartedAt: expect.any(Number),
+              requestClientInstanceId: expect.any(String),
             });
           });
 
@@ -545,6 +546,43 @@ describe("ConfigService", () => {
       value.unsubscribe();
     });
 
+    it("replaces a cached approval observed after its timestamp with the in-flight denial", async () => {
+      const approval = savedRollout(true, Date.now() + 1);
+      configApiService.get.mockImplementation(
+        () =>
+          new Promise((resolve) =>
+            setTimeout(() => resolve(response(false)), SLOW_EMISSION_GUARD + 1),
+          ),
+      );
+      const result = observeRollout(userId);
+
+      await jest.advanceTimersByTimeAsync(SLOW_EMISSION_GUARD - 1);
+      userState.nextState(approval);
+      expect(result.emissions).toEqual([null]);
+      await jest.advanceTimersByTimeAsync(1);
+      expect(result.emissions).toEqual([null, true]);
+
+      await jest.advanceTimersByTimeAsync(1);
+      result.unsubscribe();
+      expect(result.emissions).toEqual([null, true, false]);
+    });
+
+    it("keeps a live denial when a pre-restart approval arrives after the response", async () => {
+      const approval = savedRollout(true, Date.now() + RETRIEVAL_INTERVAL);
+      configApiService.get
+        .mockResolvedValueOnce(response(false))
+        .mockImplementationOnce(() => new Promise(() => {}));
+      const result = observeRollout(userId);
+      await jest.advanceTimersByTimeAsync(0);
+      expect(result.emissions).toEqual([null, false]);
+
+      userState.nextState(approval);
+      await jest.advanceTimersByTimeAsync(RETRIEVAL_INTERVAL + SLOW_EMISSION_GUARD);
+
+      result.unsubscribe();
+      expect(result.emissions).toEqual([null, false, null, false]);
+    });
+
     it("ignores an earlier activation's response and late cache write after switching away and back", async () => {
       userState.nextState(savedRollout(true));
       configApiService.get
@@ -614,6 +652,29 @@ describe("ConfigService", () => {
         await jest.advanceTimersByTimeAsync(1000);
       },
     );
+
+    it("uses a newer legacy request after its config is persisted and read back", async () => {
+      configApiService.get
+        .mockResolvedValueOnce(response(false))
+        .mockResolvedValueOnce(response(true))
+        .mockRejectedValue(new Error("offline"));
+      // Round-trip the write because the state provider can deserialize before the rollout reads it.
+      jest.spyOn(userState, "update").mockImplementationOnce(async (configureState) => {
+        const saved = ServerConfig.fromJSON(JSON.parse(JSON.stringify(configureState(null, null))));
+        userState.nextState(saved);
+        return saved;
+      });
+
+      const result = observeRollout(userId);
+      const legacy = subscribeTo(sut.serverConfig$);
+      await jest.advanceTimersByTimeAsync(0);
+      expect(result.emissions).toEqual([null, false]);
+
+      legacy.unsubscribe();
+      await jest.advanceTimersByTimeAsync(RETRIEVAL_INTERVAL);
+      expect(result.emissions).toEqual([null, false, null, true]);
+      result.unsubscribe();
+    });
 
     it("retires the previous fallback when the next refresh window starts", async () => {
       userState.nextState(savedRollout(true));

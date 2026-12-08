@@ -33,6 +33,7 @@ export class ServerConfig {
     readonly requestApiUrl?: string,
     readonly requestAccountSessionId?: string,
     readonly requestStartedAt?: number,
+    readonly requestClientInstanceId?: string,
   ) {
     this.version = serverConfigData.version;
     this.gitHash = serverConfigData.gitHash;
@@ -74,6 +75,7 @@ export class ServerConfig {
       obj.requestApiUrl,
       obj.requestAccountSessionId,
       obj.requestStartedAt,
+      obj.requestClientInstanceId,
     );
   }
 }
