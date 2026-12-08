@@ -26,7 +26,9 @@ import {
 } from "rxjs";
 import { SemVer } from "semver";
 
+import { newGuid } from "@bitwarden/guid";
 import { ServerCommunicationConfig } from "@bitwarden/sdk-internal";
+import { CONFIG_DISK, KeyDefinition, StateProvider, UserKeyDefinition } from "@bitwarden/state";
 
 import { AccountService } from "../../../auth/abstractions/account.service";
 import { AuthService } from "../../../auth/abstractions/auth.service";
@@ -48,7 +50,6 @@ import { devFlagEnabled, devFlagValue } from "../../misc/flags";
 import { ServerConfigData } from "../../models/data/server-config.data";
 import { ServerSettings } from "../../models/domain/server-settings";
 import { ServerConfigResponse } from "../../models/response/server-config.response";
-import { CONFIG_DISK, KeyDefinition, StateProvider, UserKeyDefinition } from "../../state";
 
 export const RETRIEVAL_INTERVAL = devFlagEnabled("configRetrievalIntervalMs")
   ? (devFlagValue("configRetrievalIntervalMs") as number)
@@ -94,15 +95,9 @@ const environmentComparer = (previous: Environment, current: Environment) => {
   );
 };
 
-function newestRequestConfig(latest: ServerConfig | null, candidate: ServerConfig | null) {
-  return candidate?.requestStartedAt != null &&
-    (latest?.requestStartedAt == null || candidate.requestStartedAt > latest.requestStartedAt)
-    ? candidate
-    : latest;
-}
-
 // FIXME: currently we are limited to api requests for active users. Update to accept a UserId and APIUrl once ApiService supports it.
 export class DefaultConfigService implements ConfigService {
+  private readonly clientInstanceId = newGuid();
   private lastRequestStartedAt = 0;
   private serverCommunicationConfigSubject = new ReplaySubject<ServerCommunicationConfig>(1);
 
@@ -264,7 +259,13 @@ export class DefaultConfigService implements ConfigService {
     const response$ = defer(async () => {
       const requestStartedAt = this.nextRequestStartedAt();
       const response = await this.configApiService.get(userId, apiUrl, sessionId);
-      return new ServerConfig(new ServerConfigData(response), apiUrl, sessionId, requestStartedAt);
+      return new ServerConfig(
+        new ServerConfigData(response),
+        apiUrl,
+        sessionId,
+        requestStartedAt,
+        this.clientInstanceId,
+      );
     }).pipe(
       map((config) => this.rememberRolloutConfig(userId, apiUrl, config)),
       catchError(() => of(null)),
@@ -285,7 +286,7 @@ export class DefaultConfigService implements ConfigService {
           : null,
       ),
       catchError(() => of(null)),
-      scan(newestRequestConfig, previousForSession),
+      scan((latest, candidate) => this.newestRequestConfig(latest, candidate), previousForSession),
       distinctUntilChanged(),
       tap((config) => {
         if (config != null) {
@@ -302,7 +303,10 @@ export class DefaultConfigService implements ConfigService {
                   : null,
               ),
               catchError(() => of(null)),
-              scan(newestRequestConfig, this.lastGlobalRolloutConfig.get(apiUrl) ?? null),
+              scan(
+                (latest, candidate) => this.newestRequestConfig(latest, candidate),
+                this.lastGlobalRolloutConfig.get(apiUrl) ?? null,
+              ),
               tap((globalConfig) => {
                 if (globalConfig != null) {
                   this.lastGlobalRolloutConfig.set(apiUrl, globalConfig);
@@ -330,8 +334,24 @@ export class DefaultConfigService implements ConfigService {
     return this.lastRequestStartedAt;
   }
 
-  // A persisted stamp later than any this instance could issue (for example after the clock moved
-  // back across a restart) would otherwise outrank every fresh response.
+  private newestRequestConfig(latest: ServerConfig | null, candidate: ServerConfig | null) {
+    if (candidate?.requestStartedAt == null) {
+      return latest;
+    }
+    if (latest?.requestStartedAt == null) {
+      return candidate;
+    }
+
+    // A clock correction across restarts can make a persisted request stamp look newer.
+    const candidateIsCurrent = candidate.requestClientInstanceId === this.clientInstanceId;
+    const latestIsCurrent = latest.requestClientInstanceId === this.clientInstanceId;
+    if (candidateIsCurrent !== latestIsCurrent) {
+      return candidateIsCurrent ? candidate : latest;
+    }
+    return candidate.requestStartedAt > latest.requestStartedAt ? candidate : latest;
+  }
+
+  // A clock correction can leave a persisted stamp ahead of the client's clock.
   private hasIssuableRequestStart(config: ServerConfig): boolean {
     return (
       config.requestStartedAt == null ||
@@ -349,7 +369,7 @@ export class DefaultConfigService implements ConfigService {
       const previous = configs.get(apiUrl);
       const newest =
         previous?.requestAccountSessionId === config.requestAccountSessionId
-          ? newestRequestConfig(previous ?? null, config)
+          ? this.newestRequestConfig(previous ?? null, config)
           : config;
       configs.set(apiUrl, newest);
       return newest;
@@ -513,6 +533,7 @@ export class DefaultConfigService implements ConfigService {
             apiUrl,
             sessionId,
             requestStartedAt,
+            this.clientInstanceId,
           );
 
           this.parseBootstrapConfig(response);
