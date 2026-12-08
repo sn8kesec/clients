@@ -1353,12 +1353,21 @@ export class ApiService implements ApiServiceAbstraction {
       hasUnscopedCaller: scope == null,
       promise: undefined as Promise<string>,
     };
-    entry.promise = this.internalRefreshToken(userId, scope, () => entry.hasUnscopedCaller);
+    const closeToJoiners = () => {
+      if (this.refreshTokenPromise.get(userId) === entry) {
+        this.refreshTokenPromise.delete(userId);
+      }
+    };
+    // A caller that arrives after the logout decision starts its own refresh and error handling.
+    entry.promise = this.internalRefreshToken(userId, scope, () => {
+      closeToJoiners();
+      return entry.hasUnscopedCaller;
+    });
     this.refreshTokenPromise.set(userId, entry);
     try {
       return await entry.promise;
     } finally {
-      this.refreshTokenPromise.delete(userId);
+      closeToJoiners();
     }
   }
 
@@ -1544,12 +1553,14 @@ export class ApiService implements ApiServiceAbstraction {
     const requestState$ = combineLatest([environment$, account$, userAccount$]);
     let scopeChanged = false;
     let refreshScopeChanged = false;
+    let activeSessionChanged = false;
     let identityUrl = scope?.expectedIdentityUrl;
     const scopeWatcher = new Subscription();
     if (scope != null) {
       const onScopeError = () => {
         scopeChanged = true;
         refreshScopeChanged = true;
+        activeSessionChanged = true;
       };
       scopeWatcher.add(
         environment$.subscribe({
@@ -1573,6 +1584,7 @@ export class ApiService implements ApiServiceAbstraction {
                 account?.id !== userIdMakingRequest ||
                 account?.sessionId !== scope.expectedAccountSessionId;
               scopeChanged ||= activeChanged;
+              activeSessionChanged ||= activeChanged;
               if (!tracksUserAccount) {
                 refreshScopeChanged ||= activeChanged;
               }
@@ -1621,7 +1633,8 @@ export class ApiService implements ApiServiceAbstraction {
             environment,
             key: JSON.stringify([scope.expectedAccountSessionId, identityUrl]),
             requireCurrent: requireCurrentRefreshScope,
-            isActiveSessionCurrent: () => !scopeChanged && !refreshScopeChanged,
+            // An API URL change alone leaves the sign-in that would be logged out unchanged.
+            isActiveSessionCurrent: () => !activeSessionChanged && !refreshScopeChanged,
           }
         : undefined;
       const loadScopedToken =

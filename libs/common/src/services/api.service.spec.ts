@@ -649,7 +649,7 @@ describe("ApiService", () => {
       },
     );
 
-    it.each(["current", "switched"])(
+    it.each(["current", "switched", "api-url-changed"])(
       "handles invalid_grant for an ordinary API waiter joining a legacy refresh when sign-in is %s",
       async (state) => {
         const accountInfo = mockAccountInfoWith({ sessionId: "original" });
@@ -666,16 +666,19 @@ describe("ApiService", () => {
         accountService.activeAccount$ = activeAccount;
         const url = "https://config.example.com";
         const identityUrl = "https://identity.example.com";
-        environmentService.getEnvironment$.mockReturnValue(
-          of({
-            getApiUrl: () => url,
-            getIdentityUrl: () => identityUrl,
-          } satisfies Partial<Environment> as Environment),
-        );
+        const environment = new BehaviorSubject({
+          getApiUrl: () => url,
+          getIdentityUrl: () => identityUrl,
+        } satisfies Partial<Environment> as Environment);
+        environmentService.getEnvironment$.mockReturnValue(environment);
         tokenService.getAccessToken.mockResolvedValue("expired");
         tokenService.tokenNeedsRefresh.mockResolvedValue(true);
         tokenService.getRefreshToken.mockResolvedValue("fixture_refresh");
         tokenService.decodeAccessToken.mockResolvedValueOnce({ client_id: "desktop" } as any);
+        const sharedRefreshOpenAtLogout: boolean[] = [];
+        logoutCallback.mockImplementation(async () => {
+          sharedRefreshOpenAtLogout.push((sut as any).refreshTokenPromise.has(testActiveUser));
+        });
 
         let markTokenDispatched: () => void;
         const tokenDispatched = new Promise<void>((resolve) => (markTokenDispatched = resolve));
@@ -703,6 +706,11 @@ describe("ApiService", () => {
         controller.abort();
         if (state === "switched") {
           activeAccount.next({ id: testInactiveUser, ...otherInfo });
+        } else if (state === "api-url-changed") {
+          environment.next({
+            getApiUrl: () => "https://replacement-api.example.com",
+            getIdentityUrl: () => identityUrl,
+          } satisfies Partial<Environment> as Environment);
         }
 
         resolveTokenResponse({
@@ -713,14 +721,62 @@ describe("ApiService", () => {
 
         await expect(configPromise).rejects.toMatchObject({ statusCode: 400 });
         await expect(apiPromise).rejects.toMatchObject({ statusCode: 400 });
-        if (state === "current") {
+        if (state === "switched") {
+          expect(logoutCallback).not.toHaveBeenCalled();
+        } else {
           expect(logoutCallback).toHaveBeenCalledTimes(1);
           expect(logoutCallback).toHaveBeenCalledWith("sessionExpired");
-        } else {
-          expect(logoutCallback).not.toHaveBeenCalled();
+          // Later callers cannot join a refresh whose logout decision is already made.
+          expect(sharedRefreshOpenAtLogout).toEqual([false]);
         }
       },
     );
+
+    it("lets an ordinary request after a scoped-only invalid_grant run its own refresh and logout", async () => {
+      const account = { id: testActiveUser, ...mockAccountInfoWith({ sessionId: "original" }) };
+      accountService.accounts$ = new BehaviorSubject({ [testActiveUser]: account });
+      accountService.activeAccount$ = new BehaviorSubject(account);
+      const url = "https://config.example.com";
+      const identityUrl = "https://identity.example.com";
+      environmentService.getEnvironment$.mockReturnValue(
+        of({
+          getApiUrl: () => url,
+          getIdentityUrl: () => identityUrl,
+        } satisfies Partial<Environment> as Environment),
+      );
+      tokenService.getAccessToken.mockResolvedValue("expired");
+      tokenService.tokenNeedsRefresh.mockResolvedValue(true);
+      tokenService.getRefreshToken.mockResolvedValue("fixture_refresh");
+      tokenService.decodeAccessToken.mockResolvedValue({ client_id: "desktop" } as any);
+      const invalidGrant = () =>
+        ({
+          status: 400,
+          headers: new Headers({ "content-type": "application/json" }),
+          json: async () => ({ error: "invalid_grant" }),
+        }) as Response;
+      const fetch = jest
+        .fn<Promise<Response>, [Request]>()
+        .mockResolvedValueOnce(invalidGrant())
+        .mockResolvedValueOnce(invalidGrant());
+      sut.nativeFetch = fetch;
+
+      await expect(
+        sut.send("GET", "/config", null, testActiveUser, true, {
+          expectedApiUrl: url,
+          expectedIdentityUrl: identityUrl,
+          expectedAccountSessionId: account.sessionId,
+          renewExpiredToken: true,
+        }),
+      ).rejects.toMatchObject({ statusCode: 400 });
+      expect(logoutCallback).not.toHaveBeenCalled();
+
+      await expect(
+        sut.send("GET", "/accounts/profile", null, testActiveUser, true),
+      ).rejects.toMatchObject({ statusCode: 400 });
+      expect(fetch).toHaveBeenCalledTimes(2);
+      expect(logoutCallback).toHaveBeenCalledTimes(1);
+      expect(logoutCallback).toHaveBeenCalledWith("sessionExpired");
+    });
 
     it("authenticates with non-active user when user is passed in", async () => {
       environmentService.environment$ = of({
