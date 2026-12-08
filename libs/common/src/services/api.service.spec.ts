@@ -286,21 +286,26 @@ describe("ApiService", () => {
         of({ getApiUrl: () => currentUrl } satisfies Partial<Environment> as Environment),
       );
       tokenService.getAccessToken.mockResolvedValue("fixture_token");
-      sut.nativeFetch = jest.fn();
+      const originalFetch = globalThis.fetch;
+      const fetch = jest.fn();
+      globalThis.fetch = fetch;
       sut.addMiddleware(async (request, next) => {
         await Promise.resolve();
         activeAccount.next({ ...account, sessionId: "next" });
         return next(request);
       });
 
-      await expect(
-        sut.send("GET", "/config", null, testActiveUser, true, {
-          expectedApiUrl: currentUrl,
-          expectedAccountSessionId: account.sessionId,
-        }),
-      ).rejects.toThrow("The API request's environment or sign-in changed.");
-
-      expect(sut.nativeFetch).not.toHaveBeenCalled();
+      try {
+        await expect(
+          sut.send("GET", "/config", null, testActiveUser, true, {
+            expectedApiUrl: currentUrl,
+            expectedAccountSessionId: account.sessionId,
+          }),
+        ).rejects.toThrow("The API request's environment or sign-in changed.");
+        expect(fetch).not.toHaveBeenCalled();
+      } finally {
+        globalThis.fetch = originalFetch;
+      }
     });
 
     it("authenticates with non-active user when user is passed in", async () => {

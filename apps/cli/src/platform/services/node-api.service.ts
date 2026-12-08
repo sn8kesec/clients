@@ -47,13 +47,12 @@ export class NodeApiService extends ApiService {
     );
   }
 
-  async nativeFetch(request: Request): Promise<Response> {
+  protected override async prepareNativeRequest(request: Request): Promise<void> {
     const proxy = process.env.http_proxy || process.env.https_proxy;
     if (proxy) {
       const { HttpsProxyAgent } = await import("https-proxy-agent");
       (request as any).agent = new HttpsProxyAgent(proxy);
     }
-    return fetch(request);
   }
 
   /** XMLHttpRequest is not supported in Node.js, fallback to fetch */

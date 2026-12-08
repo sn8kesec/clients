@@ -772,6 +772,28 @@ describe("ConfigService", () => {
       },
     );
 
+    it("keeps a legacy refresh in flight when an unrelated global cache entry changes", async () => {
+      const fallback = savedRollout(false);
+      globalState.nextState({ [activeApiUrl]: fallback });
+      let finishRequest: (config: ServerConfigResponse) => void;
+      configApiService.get.mockImplementation(
+        () => new Promise((resolve) => (finishRequest = resolve)),
+      );
+
+      const legacy = subscribeTo(
+        sut.serverConfig$.pipe(map((config) => config?.featureStates[rollout])),
+      );
+      await jest.advanceTimersByTimeAsync(SLOW_EMISSION_GUARD - 1);
+      globalState.nextState({ [activeApiUrl]: fallback, [apiUrl(1)]: savedRollout(false) });
+      expect(configApiService.get).toHaveBeenCalledTimes(1);
+
+      finishRequest(response(true));
+      await jest.advanceTimersByTimeAsync(1);
+      expect(legacy.emissions).toEqual([true]);
+      expect(configApiService.get).toHaveBeenCalledTimes(1);
+      legacy.unsubscribe();
+    });
+
     it("does not emit the legacy fallback when a request fails after switching accounts", async () => {
       userState.nextState(savedRollout(true));
       stateProvider.singleUser

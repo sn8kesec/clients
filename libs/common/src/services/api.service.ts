@@ -1129,15 +1129,23 @@ export class ApiService implements ApiServiceAbstraction {
     }
     await this.applyPlatformHeaders(request.headers);
 
-    const pipeline = buildFetchPipeline(this.middlewares, (req) => {
-      beforeDispatch?.(req);
-      return this.nativeFetch(req);
-    });
+    const pipeline = buildFetchPipeline(this.middlewares, (req) =>
+      beforeDispatch == null ? this.nativeFetch(req) : this.nativeFetch(req, beforeDispatch),
+    );
     return pipeline(request);
   }
 
-  nativeFetch(request: Request): Promise<Response> {
+  async nativeFetch(
+    request: Request,
+    beforeDispatch?: (request: Request) => void,
+  ): Promise<Response> {
+    await this.prepareNativeRequest(request);
+    beforeDispatch?.(request);
     return fetch(request);
+  }
+
+  protected prepareNativeRequest(_request: Request): void | Promise<void> {
+    return undefined;
   }
 
   nativeXMLHttpRequest(

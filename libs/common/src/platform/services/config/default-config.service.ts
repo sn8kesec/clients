@@ -1,8 +1,11 @@
 import {
   catchError,
   combineLatest,
+  connect,
   defer,
   distinctUntilChanged,
+  EMPTY,
+  exhaustMap,
   filter,
   firstValueFrom,
   map,
@@ -19,6 +22,7 @@ import {
   takeUntil,
   tap,
   timer,
+  withLatestFrom,
 } from "rxjs";
 import { SemVer } from "semver";
 
@@ -129,59 +133,35 @@ export class DefaultConfigService implements ConfigService {
   ) {
     const globalConfig$ = this.environmentService.globalEnvironment$.pipe(
       distinctUntilChanged(environmentComparer),
-      switchMap((environment) =>
-        this.globalConfigFor$(environment.getApiUrl()).pipe(
-          map((config) => {
-            return [config, null as UserId | null, environment, config] as const;
-          }),
-        ),
-      ),
+      switchMap((environment) => this.legacyConfigForScope$(environment, null)),
     );
 
     this.serverConfig$ = this.stateProvider.activeUserId$.pipe(
       distinctUntilChanged(),
       switchMap((userId) => {
         if (userId == null) {
-          // Global
           return globalConfig$;
         }
 
         return this.authService.authStatusFor$(userId).pipe(
           map((authStatus) => authStatus === AuthenticationStatus.Unlocked),
           distinctUntilChanged(),
-          switchMap((isUnlocked) => {
-            if (!isUnlocked) {
-              return globalConfig$;
-            }
-
-            return combineLatest([
-              this.environmentService
-                .getEnvironment$(userId)
-                .pipe(distinctUntilChanged(environmentComparer)),
-              this.userConfigFor$(userId),
-            ]).pipe(
-              switchMap(([environment, config]) => {
-                if (config == null) {
-                  // If the user doesn't have any config yet, use the global config for that url as the fallback
-                  return this.globalConfigFor$(environment.getApiUrl()).pipe(
-                    map(
-                      (globalConfig) =>
-                        [null as ServerConfig | null, userId, environment, globalConfig] as const,
-                    ),
-                  );
-                }
-
-                return of([config, userId, environment, config] as const);
-              }),
-            );
-          }),
+          switchMap((isUnlocked) =>
+            isUnlocked
+              ? combineLatest([
+                  this.environmentService
+                    .getEnvironment$(userId)
+                    .pipe(distinctUntilChanged(environmentComparer)),
+                  this.accountSessionId$(userId),
+                ]).pipe(
+                  switchMap(([environment, sessionId]) =>
+                    this.legacyConfigForScope$(environment, userId, sessionId),
+                  ),
+                )
+              : globalConfig$,
+          ),
         );
       }),
-      switchMap(([existingConfig, userId, environment, fallbackConfig]) =>
-        existingConfig == null || this.olderThanRetrievalInterval(existingConfig.utcDate)
-          ? this.renewConfig$(existingConfig, userId, environment, fallbackConfig)
-          : of(existingConfig).pipe(tap((config) => void this.gateLogRecorder(config))),
-      ),
       share({ connector: () => new ReplaySubject(1), resetOnRefCountZero: () => timer(1000) }),
     );
 
@@ -431,28 +411,70 @@ export class DefaultConfigService implements ConfigService {
     }
   }
 
+  private legacyConfigForScope$(
+    environment: Environment,
+    userId: UserId | null,
+    sessionId?: string,
+  ): Observable<ServerConfig | null> {
+    const globalConfig$ = this.globalConfigFor$(environment.getApiUrl());
+    const configs$ =
+      userId == null
+        ? globalConfig$.pipe(map((config) => ({ config, fallback: config })))
+        : this.userConfigFor$(userId).pipe(
+            switchMap((config) =>
+              config == null
+                ? globalConfig$.pipe(map((fallback) => ({ config, fallback })))
+                : of({ config, fallback: config }),
+            ),
+          );
+
+    const needsRefresh = (config: ServerConfig | null): boolean =>
+      config == null || this.olderThanRetrievalInterval(config.utcDate);
+
+    // Keep an in-flight renewal when cache state changes within the same request scope.
+    return configs$.pipe(
+      connect(
+        (shared$) =>
+          merge(
+            shared$.pipe(
+              map(({ config }) => config),
+              filter((config) => !needsRefresh(config)),
+              tap((config) => void this.gateLogRecorder(config)),
+            ),
+            shared$.pipe(
+              exhaustMap(({ config }) =>
+                needsRefresh(config)
+                  ? this.renewConfig$(config, userId, environment, sessionId).pipe(
+                      withLatestFrom(shared$),
+                      filter(([, current]) => needsRefresh(current.config)),
+                      map(([, current]) => current.fallback),
+                    )
+                  : EMPTY,
+              ),
+            ),
+          ),
+        { connector: () => new ReplaySubject(1) },
+      ),
+    );
+  }
+
   // Keep the timeout and error fallback in the subscription for this account and environment.
   private renewConfig$(
     existingConfig: ServerConfig | null,
     userId: UserId | null,
     environment: Environment,
-    fallbackConfig: ServerConfig | null,
-  ): Observable<ServerConfig | null> {
+    sessionId: string | undefined,
+  ): Observable<void> {
     return new Observable((subscriber) => {
       const handle = setTimeout(() => {
         this.logService.info("Environment did not respond in time, emitting previous config.");
-        subscriber.next(fallbackConfig);
+        subscriber.next();
       }, SLOW_EMISSION_GUARD);
 
       const renew = async () => {
         try {
           const requestStartedAt = this.nextRequestStartedAt();
           const apiUrl = environment.getApiUrl();
-          const sessionId =
-            userId == null ? undefined : await firstValueFrom(this.accountSessionId$(userId));
-          if (subscriber.closed) {
-            return;
-          }
           const response = await this.configApiService.get(userId, apiUrl, sessionId);
           clearTimeout(handle);
           if (subscriber.closed) {
@@ -495,7 +517,7 @@ export class DefaultConfigService implements ConfigService {
             `Unable to fetch ServerConfig from ${environment.getApiUrl()}`,
             error,
           );
-          subscriber.next(fallbackConfig);
+          subscriber.next();
         } finally {
           subscriber.complete();
         }
