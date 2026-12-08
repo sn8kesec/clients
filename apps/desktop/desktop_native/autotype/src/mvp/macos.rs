@@ -869,14 +869,15 @@ fn shortcut_modifier_flags(keyboard_shortcut: &[String]) -> u64 {
         .fold(0, |flags, key_flags| flags | key_flags)
 }
 
-/// Whether an AX role belongs to an element that accepts typed text.
 fn text_field_role(role: String, subrole: Option<&str>) -> String {
-    if role == AX_TEXT_FIELD && subrole == Some(AX_SECURE_TEXT_FIELD) {
-        return AX_SECURE_TEXT_FIELD.to_owned();
+    match (role.as_str(), subrole) {
+        (AX_TEXT_FIELD, Some(AX_SECURE_TEXT_FIELD)) => AX_SECURE_TEXT_FIELD.to_owned(),
+        (AX_SECURE_TEXT_FIELD, _) => String::new(),
+        _ => role,
     }
-    role
 }
 
+/// Whether an AX role belongs to an element that accepts typed text.
 fn role_is_text_field(role: &str) -> bool {
     matches!(role, AX_TEXT_FIELD | AX_SECURE_TEXT_FIELD | AX_TEXT_AREA)
 }
@@ -1258,6 +1259,7 @@ mod tests {
             AX_SECURE_TEXT_FIELD
         );
         assert_eq!(text_field_role(AX_TEXT_FIELD.into(), None), AX_TEXT_FIELD);
+        assert!(text_field_role(AX_SECURE_TEXT_FIELD.into(), None).is_empty());
         assert_eq!(
             text_field_role("AXButton".into(), Some(AX_SECURE_TEXT_FIELD)),
             "AXButton"
@@ -1322,7 +1324,7 @@ mod tests {
         pid_ctx.checkpoint();
         pid_ctx.expect().returning(|| 1234);
 
-        let mut role_ctx = MockAxOperations::focused_element_role_context();
+        let role_ctx = MockAxOperations::focused_element_role_context();
         role_ctx.expect().returning(|| "AXTextField".to_string());
         let field_ctx = MockAxOperations::focused_element_token_context();
         field_ctx.expect().returning(|| mock_token(1));

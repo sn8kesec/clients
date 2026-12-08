@@ -241,6 +241,38 @@ describe("DesktopAutotypeMvpService", () => {
       expect(global.ipc.autofill.autotypeMvp.toggle).toHaveBeenNthCalledWith(3, true);
     });
 
+    it("refuses to send credentials when two entries match the window", async () => {
+      autotypeEnabledSubject.next(true);
+      cipherViewsSubject.next(
+        ["user1", "user2"].map((username) => ({
+          login: { username, password: "pass", uris: [{ uri: "apptitle://login" }] },
+        })),
+      );
+      await service.init();
+
+      const callback = jest.fn();
+      const listen = jest.mocked(global.ipc.autofill.autotypeMvp.listenRequest);
+      await listen.mock.calls[0][0]("Login", callback);
+
+      expect(callback).toHaveBeenCalledWith(
+        Error("More than one vault item matches the window."),
+        null,
+      );
+    });
+
+    it("disables autotype and refuses requests when vault status fails", async () => {
+      autotypeEnabledSubject.next(true);
+      await service.init();
+
+      activeAccountStatusSubject.error(Error("status unavailable"));
+      const callback = jest.fn();
+      const listen = jest.mocked(global.ipc.autofill.autotypeMvp.listenRequest);
+      await listen.mock.calls[0][0]("Login", callback);
+
+      expect(global.ipc.autofill.autotypeMvp.toggle).toHaveBeenLastCalledWith(false);
+      expect(callback).toHaveBeenCalledWith(Error("Autotype requires an unlocked vault."), null);
+    });
+
     it("should toggle autotype off when the vault is locked", async () => {
       autotypeEnabledSubject.next(true);
       activeAccountStatusSubject.next(AuthenticationStatus.Locked);

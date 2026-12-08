@@ -165,13 +165,23 @@ export class DesktopAutotypeMvpService implements OnDestroy {
         }),
         takeUntil(this.destroy$),
       )
-      .subscribe(([setting, status]) => {
-        const nextEnabled = setting && status === AuthenticationStatus.Unlocked;
-        if (nextEnabled !== enabled) {
-          enabled = nextEnabled;
+      .subscribe({
+        next: ([setting, status]) => {
+          const nextEnabled = setting && status === AuthenticationStatus.Unlocked;
+          if (nextEnabled !== enabled) {
+            enabled = nextEnabled;
+            generation++;
+            ipc.autofill.autotypeMvp.toggle(enabled);
+          }
+        },
+        error: () => {
+          enabled = false;
           generation++;
-          ipc.autofill.autotypeMvp.toggle(enabled);
-        }
+          ipc.autofill.autotypeMvp.toggle(false);
+          this.logService.error(
+            "Autotype disabled because the active vault status could not be read.",
+          );
+        },
       });
 
     ipc.autofill.autotypeMvp.listenRequest(async (windowTitle, callback) => {
