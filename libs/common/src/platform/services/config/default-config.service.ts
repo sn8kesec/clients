@@ -520,9 +520,14 @@ export class DefaultConfigService implements ConfigService {
           }
           if (userId == null) {
             // update global state with new pulled config
-            await this.stateProvider.getGlobal(GLOBAL_SERVER_CONFIGURATIONS).update((configs) => {
-              return { ...configs, [apiUrl]: newConfig };
-            });
+            await this.stateProvider.getGlobal(GLOBAL_SERVER_CONFIGURATIONS).update(
+              (configs) => {
+                return { ...configs, [apiUrl]: newConfig };
+              },
+              {
+                shouldUpdate: () => !subscriber.closed,
+              },
+            );
           } else {
             // The SDK client must hold the new flags before anything observing the stored config reacts.
             await this.sdkService.setFlags(userId, toSdkFeatureFlags(newConfig));
@@ -530,7 +535,9 @@ export class DefaultConfigService implements ConfigService {
               return;
             }
             // update state with new pulled config
-            await this.stateProvider.setUserState(USER_SERVER_CONFIG, newConfig, userId);
+            await this.stateProvider.getUser(userId, USER_SERVER_CONFIG).update(() => newConfig, {
+              shouldUpdate: () => !subscriber.closed,
+            });
           }
         } catch (error) {
           this.logService.error(

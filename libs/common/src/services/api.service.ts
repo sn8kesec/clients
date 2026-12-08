@@ -1,6 +1,14 @@
 // FIXME: Update this file to be type safe and remove this and next line
 // @ts-strict-ignore
-import { combineLatest, firstValueFrom, map, of, shareReplay, Subscription } from "rxjs";
+import {
+  combineLatest,
+  firstValueFrom,
+  isObservable,
+  map,
+  of,
+  shareReplay,
+  Subscription,
+} from "rxjs";
 
 // This import has been flagged as unallowed for this class. It may be involved in a circular dependency loop.
 // eslint-disable-next-line no-restricted-imports
@@ -1504,13 +1512,24 @@ export class ApiService implements ApiServiceAbstraction {
     const account$ = (
       scope != null && userIdMakingRequest != null ? this.accountService.activeAccount$ : of(null)
     ).pipe(shareReplay({ bufferSize: 1, refCount: true }));
-    const requestState$ = combineLatest([environment$, account$]);
+    const tracksUserAccount =
+      scope?.renewExpiredToken === true &&
+      userIdMakingRequest != null &&
+      isObservable(this.accountService.accounts$);
+    const userAccount$ = (
+      tracksUserAccount
+        ? this.accountService.accounts$.pipe(map((accounts) => accounts?.[userIdMakingRequest]))
+        : of(undefined)
+    ).pipe(shareReplay({ bufferSize: 1, refCount: true }));
+    const requestState$ = combineLatest([environment$, account$, userAccount$]);
     let scopeChanged = false;
+    let refreshScopeChanged = false;
     let identityUrl = scope?.expectedIdentityUrl;
     const scopeWatcher = new Subscription();
     if (scope != null) {
       const onScopeError = () => {
         scopeChanged = true;
+        refreshScopeChanged = true;
       };
       scopeWatcher.add(
         environment$.subscribe({
@@ -1518,7 +1537,9 @@ export class ApiService implements ApiServiceAbstraction {
             scopeChanged ||= environment.getApiUrl() !== scope.expectedApiUrl;
             if (scope.renewExpiredToken) {
               identityUrl ??= environment.getIdentityUrl();
-              scopeChanged ||= environment.getIdentityUrl() !== identityUrl;
+              const identityChanged = environment.getIdentityUrl() !== identityUrl;
+              scopeChanged ||= identityChanged;
+              refreshScopeChanged ||= identityChanged;
             }
           },
           error: onScopeError,
@@ -1528,21 +1549,43 @@ export class ApiService implements ApiServiceAbstraction {
         scopeWatcher.add(
           account$.subscribe({
             next: (account) => {
-              scopeChanged ||=
+              const activeChanged =
                 account?.id !== userIdMakingRequest ||
                 account?.sessionId !== scope.expectedAccountSessionId;
+              scopeChanged ||= activeChanged;
+              if (!tracksUserAccount) {
+                refreshScopeChanged ||= activeChanged;
+              }
             },
             error: onScopeError,
           }),
         );
+        if (tracksUserAccount) {
+          scopeWatcher.add(
+            userAccount$.subscribe({
+              next: (account) => {
+                refreshScopeChanged ||=
+                  account == null ||
+                  Utils.isNullOrWhitespace(account.email) ||
+                  account.sessionId !== scope.expectedAccountSessionId;
+              },
+              error: onScopeError,
+            }),
+          );
+        }
       }
     }
 
     try {
       const [environment] = await firstValueFrom(requestState$);
       const environmentApiUrl = environment.getApiUrl();
+      const requireCurrentRefreshScope = () => {
+        if (refreshScopeChanged) {
+          throw new Error("The API request's environment or sign-in changed.");
+        }
+      };
       const requireCurrentScope = () => {
-        if (scopeChanged || scope?.signal?.aborted) {
+        if (scopeChanged || refreshScopeChanged || scope?.signal?.aborted) {
           throw new Error("The API request's environment or sign-in changed.");
         }
       };
@@ -1552,11 +1595,12 @@ export class ApiService implements ApiServiceAbstraction {
           : environmentApiUrl;
       const requestUrl = this.buildSafeApiRequestUrl(requestApiUrl, path);
 
+      // Token renewal stays bound to the sign-in and identity URL, not the caller's cancellation signal.
       const refreshScope: ScopedTokenRefresh | undefined = scope?.renewExpiredToken
         ? {
             environment,
-            key: JSON.stringify([scope.expectedAccountSessionId, environmentApiUrl, identityUrl]),
-            requireCurrent: requireCurrentScope,
+            key: JSON.stringify([scope.expectedAccountSessionId, identityUrl]),
+            requireCurrent: requireCurrentRefreshScope,
           }
         : undefined;
       const loadScopedToken =
@@ -1567,7 +1611,9 @@ export class ApiService implements ApiServiceAbstraction {
               requireCurrentScope();
               if (refreshScope != null && (await this.tokenService.tokenNeedsRefresh(userId))) {
                 requireCurrentScope();
-                return this.refreshToken(userId, refreshScope);
+                const renewedToken = await this.refreshToken(userId, refreshScope);
+                requireCurrentScope();
+                return renewedToken;
               }
               return token;
             };

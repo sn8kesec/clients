@@ -213,19 +213,18 @@ describe("ConfigService", () => {
                   await Promise.resolve();
                   events.push("setFlags resolved");
                 });
-                stateProvider.mock.setUserState.mockImplementation(async () => {
-                  events.push("setUserState");
-                  return [activeUserId, null];
-                });
+                const originalUpdate = userState.update.bind(userState);
+                const updateSpy = jest
+                  .spyOn(userState, "update")
+                  .mockImplementation(async (configureState, options) => {
+                    events.push("updateUserConfig");
+                    return originalUpdate(configureState, options);
+                  });
 
                 await firstValueFrom(sut.serverConfig$);
 
-                expect(stateProvider.mock.setUserState).toHaveBeenCalledWith(
-                  USER_SERVER_CONFIG,
-                  expect.anything(),
-                  activeUserId,
-                );
-                expect(events).toEqual(["setFlags resolved", "setUserState"]);
+                expect(updateSpy).toHaveBeenCalledTimes(1);
+                expect(events).toEqual(["setFlags resolved", "updateUserConfig"]);
               });
 
               it("completes the push before the renewed config is observable", async () => {
@@ -838,6 +837,85 @@ describe("ConfigService", () => {
       legacy.unsubscribe();
     });
 
+    it.each(["sign-in", "API URL"])(
+      "skips a queued legacy user config write when the %s changes while persistence is pending",
+      async (changed) => {
+        configApiService.get
+          .mockResolvedValueOnce(response(true))
+          .mockImplementation(() => new Promise(() => {}));
+        let releaseWrite: () => void;
+        const pendingWrite = new Promise<void>((resolve) => (releaseWrite = resolve));
+        const originalUpdate = userState.update.bind(userState);
+        const updateSpy = jest
+          .spyOn(userState, "update")
+          .mockImplementationOnce(async (configureState, options) => {
+            await pendingWrite;
+            return originalUpdate(configureState, options);
+          });
+
+        const legacy = subscribeTo(sut.serverConfig$);
+        await jest.advanceTimersByTimeAsync(0);
+        expect(updateSpy).toHaveBeenCalledTimes(1);
+        expect(userState.nextMock).not.toHaveBeenCalled();
+
+        if (changed === "sign-in") {
+          await accountService.addAccount(
+            userId,
+            mockAccountInfoWith({ sessionId: "next-sign-in" }),
+          );
+        } else {
+          activeEnvironment.next(environmentFactory(apiUrl(2)));
+        }
+
+        releaseWrite();
+        await jest.advanceTimersByTimeAsync(0);
+
+        expect(userState.nextMock).not.toHaveBeenCalled();
+        expect(await firstValueFrom(userState.state$)).toBeNull();
+        legacy.unsubscribe();
+      },
+    );
+
+    it("skips a queued legacy global config write when the API URL changes while persistence is pending", async () => {
+      const globalEnvironment = new BehaviorSubject(environmentFactory(activeApiUrl));
+      environmentService.globalEnvironment$ = globalEnvironment;
+      await accountService.switchAccount(null);
+      const globalSut = new DefaultConfigService(
+        configApiService,
+        environmentService,
+        logService,
+        stateProvider,
+        authService,
+        sdkService,
+        accountService,
+      );
+      configApiService.get
+        .mockResolvedValueOnce(response(true))
+        .mockImplementation(() => new Promise(() => {}));
+      let releaseWrite: () => void;
+      const pendingWrite = new Promise<void>((resolve) => (releaseWrite = resolve));
+      const originalUpdate = globalState.update.bind(globalState);
+      const updateSpy = jest
+        .spyOn(globalState, "update")
+        .mockImplementationOnce(async (configureState, options) => {
+          await pendingWrite;
+          return originalUpdate(configureState, options);
+        });
+
+      const legacy = subscribeTo(globalSut.serverConfig$);
+      await jest.advanceTimersByTimeAsync(0);
+      expect(updateSpy).toHaveBeenCalledTimes(1);
+      expect(globalState.nextMock).not.toHaveBeenCalled();
+
+      globalEnvironment.next(environmentFactory(apiUrl(2)));
+      releaseWrite();
+      await jest.advanceTimersByTimeAsync(0);
+
+      expect(globalState.nextMock).not.toHaveBeenCalled();
+      expect(await firstValueFrom(globalState.state$)).toBeNull();
+      legacy.unsubscribe();
+    });
+
     it("rejects account config written across logout when the next sign-in is offline", async () => {
       const authStatus = new BehaviorSubject(AuthenticationStatus.Unlocked);
       authService.authStatusFor$.mockReturnValue(authStatus);
@@ -847,14 +925,21 @@ describe("ConfigService", () => {
 
       let finishLegacyWrite: () => void;
       const write = new Promise<void>((resolve) => (finishLegacyWrite = resolve));
-      stateProvider.mock.setUserState.mockImplementationOnce(async () => {
-        await write;
-        return [userId, null];
-      });
+      const updateSpy = jest
+        .spyOn(userState, "update")
+        .mockImplementationOnce(async (configureState, options) => {
+          if (options?.shouldUpdate != null && !options.shouldUpdate(null, null)) {
+            return null;
+          }
+          const nextValue = configureState(null, null);
+          await write;
+          userState.nextState(nextValue);
+          return nextValue;
+        });
 
       const legacy = subscribeTo(sut.serverConfig$);
       await jest.advanceTimersByTimeAsync(0);
-      expect(stateProvider.mock.setUserState).toHaveBeenCalledTimes(1);
+      expect(updateSpy).toHaveBeenCalledTimes(1);
       legacy.unsubscribe();
 
       userState.nextState(null);
