@@ -716,6 +716,7 @@ export class ServiceContainer {
       this.stateProvider,
       this.authService,
       this.sdkService,
+      this.accountService,
     );
 
     this.availableRegionsService = new DefaultAvailableRegionsService(

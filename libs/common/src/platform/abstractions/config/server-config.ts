@@ -31,6 +31,7 @@ export class ServerConfig {
   constructor(
     serverConfigData: ServerConfigData,
     readonly requestApiUrl?: string,
+    readonly requestAccountSessionId?: string,
   ) {
     this.version = serverConfigData.version;
     this.gitHash = serverConfigData.gitHash;
@@ -67,6 +68,6 @@ export class ServerConfig {
       return null;
     }
 
-    return new ServerConfig(obj, obj.requestApiUrl);
+    return new ServerConfig(obj, obj.requestApiUrl, obj.requestAccountSessionId);
   }
 }

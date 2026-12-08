@@ -10,6 +10,7 @@ import { UserId } from "../../types/guid";
  * @property email - User's email address.
  * @property emailVerified - Whether the email has been verified.
  * @property name - User's display name (optional).
+ * @property sessionId - Local identifier for the current sign-in, independent of token refresh.
  * @property creationDate - Date when the account was created.
  *   Will be undefined immediately after login until the first sync completes.
  */
@@ -18,6 +19,7 @@ export type AccountInfo = {
   emailVerified: boolean;
   name: string | undefined;
   creationDate: Date | undefined;
+  sessionId?: string;
 };
 
 export type Account = { id: UserId } & AccountInfo;

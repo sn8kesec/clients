@@ -1513,6 +1513,7 @@ const safeProviders: SafeProvider[] = [
       StateProvider,
       AuthServiceAbstraction,
       SdkService,
+      AccountService,
     ],
   }),
   safeProvider({

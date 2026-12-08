@@ -87,6 +87,7 @@ describe("ConfigService", () => {
         stateProvider,
         authService,
         sdkService,
+        accountService,
       );
     });
 
@@ -342,6 +343,7 @@ describe("ConfigService", () => {
         authStatusFor$: () => of(AuthenticationStatus.Locked),
       }),
       sdkService,
+      accountService,
     );
 
     const config = await firstValueFrom(sut.serverConfig$);
@@ -369,6 +371,7 @@ describe("ConfigService", () => {
         stateProvider,
         authService,
         sdkService,
+        accountService,
       );
     });
 
@@ -407,6 +410,7 @@ describe("ConfigService", () => {
   describe("getActiveUserFeatureFlags$", () => {
     const otherUserId = "other-user" as UserId;
     const rollout = FeatureFlag.WindowsDesktopAutotype;
+    const sessionId = "initial-sign-in";
     let sut: DefaultConfigService;
     let activeEnvironment: BehaviorSubject<Environment>;
 
@@ -415,7 +419,11 @@ describe("ConfigService", () => {
     }
 
     function savedRollout(enabled: boolean) {
-      const config = new ServerConfig(new ServerConfigData(response(enabled)), activeApiUrl);
+      const config = new ServerConfig(
+        new ServerConfigData(response(enabled)),
+        activeApiUrl,
+        sessionId,
+      );
       config.utcDate = tooOld;
       return config;
     }
@@ -430,6 +438,7 @@ describe("ConfigService", () => {
 
     beforeEach(async () => {
       jest.useFakeTimers();
+      await accountService.addAccount(userId, mockAccountInfoWith({ sessionId }));
       await accountService.addAccount(otherUserId, mockAccountInfoWith({ name: "Other" }));
       await accountService.switchAccount(userId);
       authService.authStatusFor$.mockReturnValue(
@@ -447,10 +456,12 @@ describe("ConfigService", () => {
         stateProvider,
         authService,
         sdkService,
+        accountService,
       );
     });
 
     afterEach(async () => {
+      await accountService.addAccount(userId, mockAccountInfoWith());
       await accountService.switchAccount(userId);
       jest.useRealTimers();
     });
@@ -468,6 +479,7 @@ describe("ConfigService", () => {
 
       expect(rolloutValue.emissions).toEqual([null]);
       expect(configApiService.get).toHaveBeenCalledTimes(1);
+      expect(configApiService.get).toHaveBeenCalledWith(userId, activeApiUrl);
 
       await jest.advanceTimersByTimeAsync(SLOW_EMISSION_GUARD);
       expect(rolloutValue.emissions).toEqual([null, false]);
@@ -698,6 +710,41 @@ describe("ConfigService", () => {
       },
     );
 
+    it("rejects account config written across logout when the next sign-in is offline", async () => {
+      const authStatus = new BehaviorSubject(AuthenticationStatus.Unlocked);
+      authService.authStatusFor$.mockReturnValue(authStatus);
+      configApiService.get
+        .mockResolvedValueOnce(response(true))
+        .mockRejectedValue(new Error("offline"));
+
+      let finishLegacyWrite: () => void;
+      const write = new Promise<void>((resolve) => (finishLegacyWrite = resolve));
+      stateProvider.mock.setUserState.mockImplementationOnce(async () => {
+        await write;
+        return [userId, null];
+      });
+
+      const legacy = subscribeTo(sut.serverConfig$);
+      await jest.advanceTimersByTimeAsync(0);
+      expect(stateProvider.mock.setUserState).toHaveBeenCalledTimes(1);
+      legacy.unsubscribe();
+
+      userState.nextState(null);
+      authStatus.next(AuthenticationStatus.LoggedOut);
+      await accountService.clean(userId);
+      finishLegacyWrite();
+      await jest.advanceTimersByTimeAsync(0);
+
+      expect((await firstValueFrom(userState.state$))?.requestAccountSessionId).toBe(sessionId);
+      await accountService.addAccount(userId, mockAccountInfoWith({ sessionId: "next-sign-in" }));
+      authStatus.next(AuthenticationStatus.Unlocked);
+      const result = observeRollout(userId);
+      await jest.advanceTimersByTimeAsync(SLOW_EMISSION_GUARD);
+
+      expect(result.emissions).toEqual([null]);
+      result.unsubscribe();
+    });
+
     it("emits related flags atomically and clears them when the vault locks", async () => {
       const ga = FeatureFlag.WindowsDesktopAutotypeGA;
       const status = new BehaviorSubject(AuthenticationStatus.Unlocked);
@@ -708,6 +755,7 @@ describe("ConfigService", () => {
         stateProvider,
         mock<AuthService>({ authStatusFor$: () => status }),
         sdkService,
+        accountService,
       );
       configApiService.get.mockResolvedValue(
         serverConfigResponseFactory(undefined, undefined, { [rollout]: true, [ga]: true }),
@@ -742,6 +790,7 @@ describe("ConfigService", () => {
         stateProvider,
         authService,
         sdkService,
+        accountService,
       );
 
       userState.nextState(null);
@@ -791,6 +840,7 @@ describe("ConfigService", () => {
         stateProvider,
         authService,
         sdkService,
+        accountService,
       );
     });
 
@@ -925,6 +975,7 @@ describe("ConfigService", () => {
         stateProvider,
         authService,
         sdkService,
+        accountService,
       );
       await firstValueFrom(sut.serverConfig$);
     };
@@ -972,6 +1023,7 @@ describe("ConfigService", () => {
         stateProvider,
         authService,
         sdkService,
+        accountService,
       );
       await firstValueFrom(sut.serverConfig$);
 
@@ -988,6 +1040,7 @@ describe("ConfigService", () => {
         stateProvider,
         authService,
         sdkService,
+        accountService,
       );
 
       // The gate hangs off the existing pipeline, so a run that never reads config
@@ -1027,6 +1080,7 @@ describe("ConfigService", () => {
         stateProvider,
         authService,
         sdkService,
+        accountService,
       );
     });
 

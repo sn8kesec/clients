@@ -1444,17 +1444,16 @@ export class ApiService implements ApiServiceAbstraction {
     // request and we will attempt to add an access token to the request.
     const userIdMakingRequest = await this.getUserIdMakingRequest(authedOrUserId);
 
+    const expectedApiUrl = typeof apiUrl === "object" ? apiUrl?.expectedApiUrl : undefined;
     const environment = await firstValueFrom(
-      userIdMakingRequest == null
-        ? this.environmentService.environment$
-        : this.environmentService.getEnvironment$(userIdMakingRequest),
+      userIdMakingRequest != null
+        ? this.environmentService.getEnvironment$(userIdMakingRequest)
+        : expectedApiUrl == null
+          ? this.environmentService.environment$
+          : this.environmentService.globalEnvironment$,
     );
     const environmentApiUrl = environment.getApiUrl();
-    if (
-      apiUrl != null &&
-      typeof apiUrl === "object" &&
-      apiUrl.expectedApiUrl !== environmentApiUrl
-    ) {
+    if (expectedApiUrl != null && expectedApiUrl !== environmentApiUrl) {
       throw new Error("The API URL changed before the request was sent.");
     }
 
@@ -1462,16 +1461,22 @@ export class ApiService implements ApiServiceAbstraction {
       typeof apiUrl === "string" && !Utils.isNullOrWhitespace(apiUrl) ? apiUrl : environmentApiUrl;
     const requestUrl = this.buildSafeApiRequestUrl(requestApiUrl, path);
 
-    let request = await this.buildRequest(
-      method,
-      userIdMakingRequest,
-      environment,
-      hasResponse,
-      body,
-      alterHeaders,
-    );
+    const fetchResponse = async (): Promise<Response> => {
+      const request = await this.buildRequest(
+        method,
+        userIdMakingRequest,
+        environment,
+        hasResponse,
+        body,
+        alterHeaders,
+      );
+      if (expectedApiUrl != null) {
+        request.redirect = "error";
+      }
+      return this.fetch(this.httpOperations.createRequest(requestUrl, request));
+    };
 
-    let response = await this.fetch(this.httpOperations.createRequest(requestUrl, request));
+    let response = await fetchResponse();
 
     // First, check to see if we were making an authenticated request and received an Unauthorized (401)
     // response.  This could mean that we attempted to make a request with an expired access token.
@@ -1484,15 +1489,7 @@ export class ApiService implements ApiServiceAbstraction {
       this.logService.warning(
         "Unauthorized response received for request to " + path + ". Attempting request again.",
       );
-      request = await this.buildRequest(
-        method,
-        userIdMakingRequest,
-        environment,
-        hasResponse,
-        body,
-        alterHeaders,
-      );
-      response = await this.fetch(this.httpOperations.createRequest(requestUrl, request));
+      response = await fetchResponse();
     }
 
     // At this point we are processing either the initial response or the response for the retry with the refreshed

@@ -26,6 +26,7 @@ import { SemVer } from "semver";
 
 import { ServerCommunicationConfig } from "@bitwarden/sdk-internal";
 
+import { AccountService } from "../../../auth/abstractions/account.service";
 import { AuthService } from "../../../auth/abstractions/auth.service";
 import { AuthenticationStatus } from "../../../auth/enums/authentication-status";
 import {
@@ -118,6 +119,7 @@ export class DefaultConfigService implements ConfigService {
     private stateProvider: StateProvider,
     private authService: AuthService,
     private sdkService: SdkService,
+    private accountService: AccountService,
   ) {
     const globalConfig$ = this.environmentService.globalEnvironment$.pipe(
       distinctUntilChanged(environmentComparer),
@@ -212,13 +214,17 @@ export class DefaultConfigService implements ConfigService {
           distinctUntilChanged(),
           switchMap((unlocked) =>
             unlocked
-              ? this.environmentService.getEnvironment$(userId).pipe(
-                  distinctUntilChanged(environmentComparer),
-                  switchMap((environment) =>
+              ? combineLatest([
+                  this.environmentService
+                    .getEnvironment$(userId)
+                    .pipe(distinctUntilChanged(environmentComparer)),
+                  this.accountSessionId$(userId),
+                ]).pipe(
+                  switchMap(([environment, sessionId]) =>
                     timer(RETRIEVAL_INTERVAL, RETRIEVAL_INTERVAL).pipe(
                       startWith(0),
                       switchMap(() =>
-                        this.readRolloutConfig$(userId, environment.getApiUrl()).pipe(
+                        this.readRolloutConfig$(userId, environment.getApiUrl(), sessionId).pipe(
                           map((config) => (config == null ? null : { userId, config })),
                           startWith(null),
                         ),
@@ -268,9 +274,20 @@ export class DefaultConfigService implements ConfigService {
     );
   }
 
-  private readRolloutConfig$(userId: UserId, apiUrl: string): Observable<ServerConfig | null> {
+  private accountSessionId$(userId: UserId): Observable<string | undefined> {
+    return this.accountService.accounts$.pipe(
+      map((accounts) => accounts[userId]?.sessionId),
+      distinctUntilChanged(),
+    );
+  }
+
+  private readRolloutConfig$(
+    userId: UserId,
+    apiUrl: string,
+    sessionId: string | undefined,
+  ): Observable<ServerConfig | null> {
     const response$ = defer(() => this.configApiService.get(userId, apiUrl)).pipe(
-      map((response) => new ServerConfig(new ServerConfigData(response), apiUrl)),
+      map((response) => new ServerConfig(new ServerConfigData(response), apiUrl, sessionId)),
       tap((config) => this.rememberRolloutConfig(userId, apiUrl, config)),
       catchError(() => of(null)),
       shareReplay({ bufferSize: 1, refCount: true }),
@@ -279,12 +296,14 @@ export class DefaultConfigService implements ConfigService {
     const previous = this.lastRolloutConfig.get(userId)?.get(apiUrl);
     // A verified response outranks the legacy cache, which can still be writing older data.
     const fallback$ =
-      previous != null
+      previous != null && previous.requestAccountSessionId === sessionId
         ? of(previous)
         : defer(() => this.userConfigFor$(userId)).pipe(
             take(1),
             switchMap((config) =>
-              config?.requestApiUrl === apiUrl
+              sessionId != null &&
+              config?.requestApiUrl === apiUrl &&
+              config.requestAccountSessionId === sessionId
                 ? of(config)
                 : this.globalConfigFor$(apiUrl).pipe(
                     take(1),
@@ -401,9 +420,11 @@ export class DefaultConfigService implements ConfigService {
     }, SLOW_EMISSION_GUARD);
     try {
       const apiUrl = environment.getApiUrl();
+      const sessionId =
+        userId == null ? undefined : await firstValueFrom(this.accountSessionId$(userId));
       const response = await this.configApiService.get(userId, apiUrl);
       clearTimeout(handle);
-      const newConfig = new ServerConfig(new ServerConfigData(response), apiUrl);
+      const newConfig = new ServerConfig(new ServerConfigData(response), apiUrl, sessionId);
 
       this.parseBootstrapConfig(response);
 

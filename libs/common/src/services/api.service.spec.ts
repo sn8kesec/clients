@@ -73,6 +73,7 @@ describe("ApiService", () => {
         credentials: request.credentials,
         method: request.method,
         mode: request.mode,
+        redirect: request.redirect,
         signal: request.signal ?? undefined,
         headers: new Headers(request.headers),
       } satisfies Partial<Request> as unknown as Request;
@@ -130,6 +131,7 @@ describe("ApiService", () => {
       expect(nativeFetch).toHaveBeenCalledTimes(1);
       const request = nativeFetch.mock.calls[0][0];
       expect(request.url).toBe("https://authed.example.com/something");
+      expect(request.redirect).toBe("error");
       // This should get set for users of send
       expect(request.cache).toBe("no-store");
       // TODO: Could expect on the credentials parameter
@@ -142,6 +144,29 @@ describe("ApiService", () => {
       expect(request.headers.get("Authorization")).toBe("Bearer access_token");
       // The response body
       expect(response).toEqual({ hello: "world" });
+    });
+
+    it("binds an unauthenticated config request to the global environment", async () => {
+      environmentService.environment$ = of({
+        getApiUrl: () => "https://account.example.com",
+      } satisfies Partial<Environment> as Environment);
+      environmentService.globalEnvironment$ = of({
+        getApiUrl: () => "https://global.example.com",
+      } satisfies Partial<Environment> as Environment);
+      const nativeFetch = jest.fn<Promise<Response>, [Request]>().mockResolvedValue({
+        status: 200,
+        json: async () => ({ featureStates: {} }),
+        headers: new Headers({ "content-type": "application/json" }),
+      } satisfies Partial<Response> as Response);
+      sut.nativeFetch = nativeFetch;
+
+      await sut.send("GET", "/config", null, false, true, {
+        expectedApiUrl: "https://global.example.com",
+      });
+
+      expect(nativeFetch).toHaveBeenCalledTimes(1);
+      expect(nativeFetch.mock.calls[0][0].url).toBe("https://global.example.com/config");
+      expect(nativeFetch.mock.calls[0][0].redirect).toBe("error");
     });
 
     it("rejects a changed environment before sending an authenticated request", async () => {
