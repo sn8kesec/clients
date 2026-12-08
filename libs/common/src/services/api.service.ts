@@ -116,6 +116,7 @@ type ScopedTokenRefresh = {
   environment: Environment;
   key: string;
   requireCurrent: () => void;
+  isActiveSessionCurrent: () => boolean;
 };
 
 export const EventUploadBatchSize = 100;
@@ -128,7 +129,10 @@ export const EventUploadBatchSize = 100;
 export class ApiService implements ApiServiceAbstraction {
   private device: DeviceType;
   private deviceType: string;
-  private refreshTokenPromise = new Map<UserId, { key?: string; promise: Promise<string> }>();
+  private refreshTokenPromise = new Map<
+    UserId,
+    { key?: string; promise: Promise<string>; hasUnscopedCaller: boolean }
+  >();
 
   /**
    * The message (responseJson.ErrorModel.Message) that comes back from the server when a new device verification is required.
@@ -1337,23 +1341,35 @@ export class ApiService implements ApiServiceAbstraction {
       if (scope != null && existing.key !== scope.key) {
         throw new Error("An access token refresh from another request scope is still pending.");
       }
+      if (scope == null) {
+        existing.hasUnscopedCaller = true;
+      }
       return existing.promise;
     }
 
     // Only one renewal may use the account's refresh token at a time.
-    const promise = this.internalRefreshToken(userId, scope);
-    this.refreshTokenPromise.set(userId, { key: scope?.key, promise });
+    const entry = {
+      key: scope?.key,
+      hasUnscopedCaller: scope == null,
+      promise: undefined as Promise<string>,
+    };
+    entry.promise = this.internalRefreshToken(userId, scope, () => entry.hasUnscopedCaller);
+    this.refreshTokenPromise.set(userId, entry);
     try {
-      return await promise;
+      return await entry.promise;
     } finally {
       this.refreshTokenPromise.delete(userId);
     }
   }
 
-  private async internalRefreshToken(userId: UserId, scope?: ScopedTokenRefresh): Promise<string> {
+  private async internalRefreshToken(
+    userId: UserId,
+    scope?: ScopedTokenRefresh,
+    hasUnscopedCaller: () => boolean = () => scope == null,
+  ): Promise<string> {
     const refreshToken = await this.tokenService.getRefreshToken(userId);
     if (refreshToken != null && refreshToken !== "") {
-      return await this.refreshAccessToken(userId, scope);
+      return await this.refreshAccessToken(userId, scope, hasUnscopedCaller);
     }
 
     const clientId = await this.tokenService.getClientId(userId);
@@ -1362,14 +1378,18 @@ export class ApiService implements ApiServiceAbstraction {
       return await this.refreshApiToken(userId, scope);
     }
 
-    if (scope == null) {
+    if (scope == null || (hasUnscopedCaller() && scope.isActiveSessionCurrent())) {
       this.refreshAccessTokenErrorCallback();
     }
 
     throw new Error("Cannot refresh access token, no refresh token or api keys are stored.");
   }
 
-  private async refreshAccessToken(userId: UserId, scope?: ScopedTokenRefresh): Promise<string> {
+  private async refreshAccessToken(
+    userId: UserId,
+    scope?: ScopedTokenRefresh,
+    hasUnscopedCaller: () => boolean = () => scope == null,
+  ): Promise<string> {
     const refreshToken = await this.tokenService.getRefreshToken(userId);
     if (refreshToken == null || refreshToken === "") {
       throw new Error();
@@ -1434,10 +1454,10 @@ export class ApiService implements ApiServiceAbstraction {
           : await this.tokenService.setTokens(...tokenArgs, undefined, scope.requireCurrent);
       return refreshedTokens.accessToken;
     } else {
-      const error =
-        scope == null
-          ? await this.handleTokenRefreshRequestError(response)
-          : new ErrorResponse(await this.getJsonResponse(response), response.status, true);
+      const error = await this.handleTokenRefreshRequestError(
+        response,
+        () => scope == null || (hasUnscopedCaller() && scope.isActiveSessionCurrent()),
+      );
       return Promise.reject(error);
     }
   }
@@ -1601,6 +1621,7 @@ export class ApiService implements ApiServiceAbstraction {
             environment,
             key: JSON.stringify([scope.expectedAccountSessionId, identityUrl]),
             requireCurrent: requireCurrentRefreshScope,
+            isActiveSessionCurrent: () => !scopeChanged && !refreshScopeChanged,
           }
         : undefined;
       const loadScopedToken =
@@ -1859,13 +1880,20 @@ export class ApiService implements ApiServiceAbstraction {
    * @param response The response from the token refresh request.
    * @returns An ErrorResponse with a message based on the response status.
    */
-  private async handleTokenRefreshRequestError(response: Response): Promise<ErrorResponse> {
+  private async handleTokenRefreshRequestError(
+    response: Response,
+    shouldLogout: () => boolean = () => true,
+  ): Promise<ErrorResponse> {
     const responseJson = await this.getJsonResponse(response);
 
     // IdentityServer will return an invalid_grant response if the refresh token has expired.
     // This means that the user's session has expired, and they need to log out.
     // We issue the logoutCallback() to log the user out through messaging.
-    if (response.status === HttpStatusCode.BadRequest && responseJson?.error === "invalid_grant") {
+    if (
+      response.status === HttpStatusCode.BadRequest &&
+      responseJson?.error === "invalid_grant" &&
+      shouldLogout()
+    ) {
       await this.logoutCallback("sessionExpired");
     }
 

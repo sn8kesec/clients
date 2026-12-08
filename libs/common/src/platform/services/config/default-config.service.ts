@@ -512,6 +512,7 @@ export class DefaultConfigService implements ConfigService {
             await this.environmentService.setCloudRegion(
               userId,
               newConfig?.environment?.cloudRegion,
+              () => !subscriber.closed,
             );
           }
 

@@ -305,11 +305,14 @@ export class DefaultEnvironmentService implements EnvironmentService {
     return new SelfHostedEnvironment(urls);
   }
 
-  async setCloudRegion(userId: UserId | null, region: CloudRegion) {
+  async setCloudRegion(userId: UserId | null, region: CloudRegion, shouldUpdate?: () => boolean) {
+    const updateOptions = shouldUpdate == null ? undefined : { shouldUpdate };
     if (userId == null) {
-      await this.globalCloudRegionState.update(() => region);
+      await this.globalCloudRegionState.update(() => region, updateOptions);
     } else {
-      await this.stateProvider.getUser(userId, USER_CLOUD_REGION_KEY).update(() => region);
+      await this.stateProvider
+        .getUser(userId, USER_CLOUD_REGION_KEY)
+        .update(() => region, updateOptions);
     }
   }
 

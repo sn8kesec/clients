@@ -506,5 +506,18 @@ describe("EnvironmentService", () => {
         expect(await firstValueFrom(sut.cloudWebVaultUrl$)).toBe(expectedVault);
       },
     );
+
+    it("skips updating cloud region when shouldUpdate returns false", async () => {
+      await switchUser(testUser);
+      await sut.setCloudRegion(testUser, Region.US);
+      await sut.setCloudRegion(null, Region.US);
+
+      await sut.setCloudRegion(testUser, Region.EU, () => false);
+      await sut.setCloudRegion(null, Region.EU, () => false);
+
+      expect(await firstValueFrom(sut.cloudWebVaultUrl$)).toBe("https://vault.bitwarden.com");
+      await switchUser(null);
+      expect(await firstValueFrom(sut.cloudWebVaultUrl$)).toBe("https://vault.bitwarden.com");
+    });
   });
 });

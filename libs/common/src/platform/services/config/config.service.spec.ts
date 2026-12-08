@@ -916,6 +916,37 @@ describe("ConfigService", () => {
       legacy.unsubscribe();
     });
 
+    it("guards queued cloud region writes against scope changes", async () => {
+      const euResponse = serverConfigResponseFactory(undefined, undefined, { [rollout]: true });
+      euResponse.environment.cloudRegion = "EU";
+      configApiService.get
+        .mockResolvedValueOnce(euResponse)
+        .mockImplementation(() => new Promise(() => {}));
+
+      let capturedGuard: (() => boolean) | undefined;
+      let releaseRegionWrite: () => void;
+      const pendingRegionWrite = new Promise<void>((resolve) => (releaseRegionWrite = resolve));
+      environmentService.setCloudRegion.mockImplementationOnce(
+        async (_id, _region, shouldUpdate) => {
+          capturedGuard = shouldUpdate;
+          await pendingRegionWrite;
+        },
+      );
+
+      const legacy = subscribeTo(sut.serverConfig$);
+      await jest.advanceTimersByTimeAsync(0);
+      expect(environmentService.setCloudRegion).toHaveBeenCalledTimes(1);
+      expect(capturedGuard?.()).toBe(true);
+
+      activeEnvironment.next(environmentFactory(apiUrl(2)));
+      expect(capturedGuard?.()).toBe(false);
+
+      releaseRegionWrite();
+      await jest.advanceTimersByTimeAsync(0);
+      expect(userState.nextMock).not.toHaveBeenCalled();
+      legacy.unsubscribe();
+    });
+
     it("rejects account config written across logout when the next sign-in is offline", async () => {
       const authStatus = new BehaviorSubject(AuthenticationStatus.Unlocked);
       authService.authStatusFor$.mockReturnValue(authStatus);
