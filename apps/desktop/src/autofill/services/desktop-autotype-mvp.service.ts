@@ -18,10 +18,7 @@ import {
 import { AccountService } from "@bitwarden/common/auth/abstractions/account.service";
 import { AuthService } from "@bitwarden/common/auth/abstractions/auth.service";
 import { AuthenticationStatus } from "@bitwarden/common/auth/enums/authentication-status";
-import { AutotypeFeatureFlagState } from "@bitwarden/common/desktop-native/enums/autotype-feature-flag-state.enum";
-import { autotypeFeatureFlagState$ } from "@bitwarden/common/desktop-native/services/autotype-feature-flags";
 import { DeviceType } from "@bitwarden/common/enums";
-import { ConfigService } from "@bitwarden/common/platform/abstractions/config/config.service";
 import { PlatformUtilsService } from "@bitwarden/common/platform/abstractions/platform-utils.service";
 import {
   GlobalStateProvider,
@@ -82,7 +79,6 @@ export class DesktopAutotypeMvpService implements OnDestroy {
     private cipherService: CipherService,
     private globalStateProvider: GlobalStateProvider,
     private platformUtilsService: PlatformUtilsService,
-    private configService: ConfigService,
     private desktopAutotypePolicy: DesktopAutotypeDefaultSettingPolicy,
     private logService: LogService,
   ) {
@@ -164,25 +160,18 @@ export class DesktopAutotypeMvpService implements OnDestroy {
 
   // Returns an observable that represents whether autotype is enabled for the current user.
   //
-  // The MVP remains available without Premium or the MVP flag. On Windows, the GA
-  // setting replaces its control, so the MVP shortcut must be disabled in that state.
+  // The GA service does not register a shortcut yet, so the MVP remains available
+  // while either Windows autotype flag is set.
   private get autotypeFeatureEnabled$(): Observable<boolean> {
-    const mvpAvailable$ =
-      this.platformUtilsService.getDevice() === DeviceType.WindowsDesktop
-        ? autotypeFeatureFlagState$(this.configService).pipe(
-            map((state) => state !== AutotypeFeatureFlagState.Ga),
-          )
-        : of(true);
     return combineLatest([
       // if the user has enabled the setting
       this.autotypeEnabledUserSetting$,
       // if there is an active account with an unlocked vault
       this.authService.activeAccountStatus$,
-      mvpAvailable$,
     ]).pipe(
       map(
-        ([settingsEnabled, authStatus, mvpAvailable]) =>
-          settingsEnabled && authStatus === AuthenticationStatus.Unlocked && mvpAvailable,
+        ([settingsEnabled, authStatus]) =>
+          settingsEnabled && authStatus === AuthenticationStatus.Unlocked,
       ),
       distinctUntilChanged(), // Only emit when the boolean result changes
       takeUntil(this.destroy$),

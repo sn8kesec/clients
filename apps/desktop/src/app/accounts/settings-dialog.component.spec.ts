@@ -1373,12 +1373,14 @@ describe("SettingsDialogComponent", () => {
         ).not.toBeNull();
       });
 
-      it("hides the MVP control when only the GA flag is enabled so both do not appear at once", async () => {
+      it("keeps the working MVP control available when only the GA flag is enabled", async () => {
         mockAutotypeFlags(false, true);
+        billingAccountProfileStateService.hasPremiumFromAnySource$.mockReturnValue(of(false));
         await component.ngOnInit();
         fixture.detectChanges();
 
-        expect((component as any).showEnableAutotype()).toBe(false);
+        expect((component as any).showEnableAutotype()).toBe(true);
+        expect((component as any).form.controls.enableAutotype.enabled).toBe(true);
         expect((component as any).showEnableAutotypeGa()).toBe(true);
       });
 

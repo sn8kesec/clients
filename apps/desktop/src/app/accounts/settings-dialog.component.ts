@@ -284,9 +284,8 @@ export class SettingsDialogComponent implements OnInit {
     // Autotype MVP is supported on Windows and non-MAS macOS (Mac App Store builds run in
     // the App Sandbox where Accessibility-based autotype is unavailable). Unlike upstream,
     // this fork shows and enables the MVP setting without gating on the server feature flag
-    // or Premium. The GA control stays Windows-only and flag-driven because the GA service
-    // returns early on macOS; when GA is active on Windows, hide the MVP control so both do
-    // not appear at once.
+    // or Premium. Keep the MVP control available until the Windows GA service can
+    // register its own shortcut.
     const isAutotypeMvpSupported =
       this.isWindows || (this.isMac && !this.platformUtilsService.isMacAppStore());
     if (isAutotypeMvpSupported) {
@@ -297,9 +296,7 @@ export class SettingsDialogComponent implements OnInit {
       autotypeFeatureFlagState$(this.configService)
         .pipe(takeUntilDestroyed(this.destroyRef))
         .subscribe((state) => {
-          const showGa = state === AutotypeFeatureFlagState.Ga;
-          this.showEnableAutotypeGa.set(showGa);
-          this.showEnableAutotype.set(!showGa);
+          this.showEnableAutotypeGa.set(state === AutotypeFeatureFlagState.Ga);
         });
     }
 

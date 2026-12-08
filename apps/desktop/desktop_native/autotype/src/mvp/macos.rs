@@ -68,6 +68,7 @@ const AX_FOCUSED_WINDOW_ATTR: &str = "AXFocusedWindow";
 const AX_MAIN_WINDOW_ATTR: &str = "AXMainWindow";
 const AX_MANUAL_ACCESSIBILITY_ATTR: &str = "AXManualAccessibility";
 const AX_ROLE_ATTR: &str = "AXRole";
+const AX_SUBROLE_ATTR: &str = "AXSubrole";
 const AX_TITLE_ATTR: &str = "AXTitle";
 
 // AX roles of elements that accept typed text. On macOS, password fields typically report
@@ -409,7 +410,17 @@ impl SnapshotOperations for MacAxOperations {
             };
             let role = element
                 .as_ref()
-                .and_then(|e| ax_copy_string_attribute(e.as_CFTypeRef(), AX_ROLE_ATTR))
+                .and_then(|element| {
+                    let element = element.as_CFTypeRef();
+                    let role = ax_copy_string_attribute(element, AX_ROLE_ATTR)?;
+                    if role == AX_TEXT_FIELD
+                        && ax_copy_string_attribute(element, AX_SUBROLE_ATTR).as_deref()
+                            == Some(AX_SECURE_TEXT_FIELD)
+                    {
+                        return Some(AX_SECURE_TEXT_FIELD.to_owned());
+                    }
+                    Some(role)
+                })
                 .unwrap_or_default();
             if focused_application()? != app {
                 return None;
@@ -700,6 +711,12 @@ fn type_input_with_target<A: AxOperations + SnapshotOperations, E: EventOperatio
     }
     let _in_progress_guard = InProgressGuard;
 
+    if input.split(|&unit| unit == TAB_CODE_UNIT).nth(2).is_some() {
+        return Err(anyhow!(
+            "Autotype cancelled: a username or password contains a Tab character."
+        ));
+    }
+
     if !A::is_process_trusted() {
         error!("The Accessibility permission is required for Autotype.");
         return Err(anyhow!(
@@ -744,15 +761,21 @@ fn type_input_with_target<A: AxOperations + SnapshotOperations, E: EventOperatio
     // The input holds vault secrets; log only its length.
     debug!(input_len = input.len(), role = %role, "Typing into the focused element.");
 
+    let mut typing_password = false;
     for units in group_utf16(input) {
-        if let Some(target) = &captured_target {
-            super::validate_input_generation(target.0.generation)?;
-        }
-        let (_, current_field, _) = validate_focused_target::<A>(Some(&baseline))?;
+        let (_, current_field, current_role) = validate_focused_target::<A>(Some(&baseline))?;
         if current_field != field {
             return Err(anyhow!(
                 "Autotype cancelled: the focused field changed during typing."
             ));
+        }
+        if typing_password && current_role != AX_SECURE_TEXT_FIELD {
+            return Err(anyhow!(
+                "Autotype cancelled: the password field is no longer secure."
+            ));
+        }
+        if let Some(target) = &captured_target {
+            super::validate_input_generation(target.0.generation)?;
         }
         if units.len() == 1 && units[0] == TAB_CODE_UNIT {
             E::post_key_code(baseline.pid, K_VK_TAB);
@@ -761,9 +784,15 @@ fn type_input_with_target<A: AxOperations + SnapshotOperations, E: EventOperatio
                 if let Some(target) = &captured_target {
                     super::validate_input_generation(target.0.generation)?;
                 }
-                let (_, next_field, _) = validate_focused_target::<A>(Some(&baseline))?;
+                let (_, next_field, next_role) = validate_focused_target::<A>(Some(&baseline))?;
                 if next_field != field {
+                    if next_role != AX_SECURE_TEXT_FIELD {
+                        return Err(anyhow!(
+                            "Autotype cancelled: Tab did not move focus to a secure password field."
+                        ));
+                    }
                     field = next_field;
+                    typing_password = true;
                     break;
                 }
                 if start.elapsed() >= Duration::from_millis(250) {
@@ -1019,7 +1048,7 @@ mod tests {
 
     #[test]
     #[serial]
-    fn stops_typing_when_autotype_is_disabled() {
+    fn stops_typing_when_autotype_is_disabled_during_a_focus_check() {
         clear_captured_target();
         store_captured_target(Some((
             FocusedTarget {
@@ -1041,11 +1070,15 @@ mod tests {
         let role = MockAxOperations::focused_element_role_context();
         role.expect().returning(|| "AXTextField".into());
         let field = MockAxOperations::focused_element_token_context();
-        field.expect().returning(|| mock_token(1));
-        let text = MockEventOperations::post_unicode_text_context();
-        text.expect().once().returning(|_, _| {
-            super::super::cancel_pending_input();
+        let checks = AtomicUsize::new(0);
+        field.expect().returning(move || {
+            if checks.fetch_add(1, Ordering::SeqCst) == 3 {
+                super::super::cancel_pending_input();
+            }
+            mock_token(1)
         });
+        let text = MockEventOperations::post_unicode_text_context();
+        text.expect().once().returning(|_, _| ());
 
         let error = type_input_with_target::<MockAxOperations, MockEventOperations>(
             &[0x61, 0x62],
@@ -1140,6 +1173,26 @@ mod tests {
     #[test]
     #[serial]
     fn refuses_password_when_tab_does_not_change_fields() {
+        assert_password_refused_for_plain_field(false, "Tab did not move focus");
+    }
+
+    #[test]
+    #[serial]
+    fn refuses_password_when_tab_moves_to_another_plain_field() {
+        assert_password_refused_for_plain_field(true, "secure password field");
+    }
+
+    #[test]
+    #[serial]
+    fn refuses_ambiguous_username_password_separator_before_typing() {
+        clear_captured_target();
+        let input: Vec<u16> = "us\ter\tpw".encode_utf16().collect();
+        let error =
+            type_input_impl::<MockAxOperations, MockEventOperations>(&input, &[]).unwrap_err();
+        assert!(error.to_string().contains("contains a Tab character"));
+    }
+
+    fn assert_password_refused_for_plain_field(tab_moves_focus: bool, expected_error: &str) {
         clear_captured_target();
         let trusted = MockAxOperations::is_process_trusted_context();
         trusted.expect().returning(|| true);
@@ -1151,8 +1204,15 @@ mod tests {
         window.expect().returning(|| mock_token(1));
         let role = MockAxOperations::focused_element_role_context();
         role.expect().returning(|| "AXTextField".to_string());
+        let calls = AtomicUsize::new(0);
         let field = MockAxOperations::focused_element_token_context();
-        field.expect().returning(|| mock_token(1));
+        field.expect().returning(move || {
+            if tab_moves_focus && calls.fetch_add(1, Ordering::SeqCst) >= 5 {
+                mock_token(2)
+            } else {
+                mock_token(1)
+            }
+        });
         let text = MockEventOperations::post_unicode_text_context();
         text.expect().times(2).returning(|_, _| ());
         let key = MockEventOperations::post_key_code_context();
@@ -1161,7 +1221,7 @@ mod tests {
         let input: Vec<u16> = "us\tpw".encode_utf16().collect();
         let error =
             type_input_impl::<MockAxOperations, MockEventOperations>(&input, &[]).unwrap_err();
-        assert!(error.to_string().contains("Tab did not move focus"));
+        assert!(error.to_string().contains(expected_error));
     }
 
     #[test]
@@ -1177,7 +1237,14 @@ mod tests {
         let window = MockAxOperations::focused_window_token_context();
         window.expect().returning(|| mock_token(1));
         let role = MockAxOperations::focused_element_role_context();
-        role.expect().returning(|| "AXTextField".to_string());
+        let roles = AtomicUsize::new(0);
+        role.expect().returning(move || {
+            if roles.fetch_add(1, Ordering::SeqCst) < 5 {
+                AX_TEXT_FIELD.into()
+            } else {
+                AX_SECURE_TEXT_FIELD.into()
+            }
+        });
         let calls = AtomicUsize::new(0);
         let field = MockAxOperations::focused_element_token_context();
         field
@@ -1697,7 +1764,14 @@ mod tests {
 
         let role_ctx = MockAxOperations::focused_element_role_context();
         role_ctx.checkpoint();
-        role_ctx.expect().returning(|| "AXTextField".to_string());
+        let role_calls = AtomicUsize::new(0);
+        role_ctx.expect().returning(move || {
+            if role_calls.fetch_add(1, Ordering::SeqCst) < 6 {
+                AX_TEXT_FIELD.into()
+            } else {
+                AX_SECURE_TEXT_FIELD.into()
+            }
+        });
 
         let field_calls = AtomicUsize::new(0);
         let field_ctx = MockAxOperations::focused_element_token_context();
