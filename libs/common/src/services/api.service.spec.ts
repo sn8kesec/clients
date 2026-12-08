@@ -1,5 +1,5 @@
 import { mock, MockProxy } from "jest-mock-extended";
-import { ObservedValueOf, of } from "rxjs";
+import { BehaviorSubject, ObservedValueOf, of } from "rxjs";
 
 import { newGuid } from "@bitwarden/guid";
 import { UserId } from "@bitwarden/user-core";
@@ -181,9 +181,78 @@ describe("ApiService", () => {
         sut.send("GET", "/config", null, testActiveUser, true, {
           expectedApiUrl: "https://previous.example.com",
         }),
-      ).rejects.toThrow("The API URL changed before the request was sent.");
+      ).rejects.toThrow("The API request's environment or sign-in changed.");
 
       expect(tokenService.getAccessToken).not.toHaveBeenCalled();
+      expect(sut.nativeFetch).not.toHaveBeenCalled();
+    });
+
+    it.each(["sign-in", "server URL"])(
+      "does not retry a scoped 401 after the %s changes",
+      async (changed) => {
+        const account = {
+          id: testActiveUser,
+          ...mockAccountInfoWith({ sessionId: "initial-sign-in" }),
+        };
+        const activeAccount = new BehaviorSubject(account);
+        accountService.activeAccount$ = activeAccount;
+        const initialUrl = "https://initial.example.com";
+        const environment = new BehaviorSubject<Environment>({
+          getApiUrl: () => initialUrl,
+        } satisfies Partial<Environment> as Environment);
+        environmentService.getEnvironment$.mockReturnValue(environment);
+        tokenService.getAccessToken.mockResolvedValue("initial_fixture_token");
+        tokenService.tokenNeedsRefresh.mockResolvedValue(false);
+        const fetch = jest.fn<Promise<Response>, [Request]>().mockImplementationOnce(async () => {
+          if (changed === "sign-in") {
+            activeAccount.next({ ...account, sessionId: "next-sign-in" });
+          } else {
+            environment.next({
+              getApiUrl: () => "https://next.example.com",
+            } satisfies Partial<Environment> as Environment);
+          }
+          tokenService.getAccessToken.mockResolvedValue("next_fixture_token");
+          return { status: 401, headers: new Headers() } as Response;
+        });
+        sut.nativeFetch = fetch;
+
+        await expect(
+          sut.send("GET", "/config", null, testActiveUser, true, {
+            expectedApiUrl: initialUrl,
+            expectedAccountSessionId: account.sessionId,
+          }),
+        ).rejects.toThrow("The API request's environment or sign-in changed.");
+
+        expect(fetch).toHaveBeenCalledTimes(1);
+        expect(fetch.mock.calls[0][0].headers.get("Authorization")).toBe(
+          "Bearer initial_fixture_token",
+        );
+        expect(logoutCallback).not.toHaveBeenCalled();
+      },
+    );
+
+    it("does not send credentials if the server changes and changes back during credential lookup", async () => {
+      const initialEnvironment = {
+        getApiUrl: () => "https://initial.example.com",
+      } satisfies Partial<Environment> as Environment;
+      const environment = new BehaviorSubject(initialEnvironment);
+      environmentService.getEnvironment$.mockReturnValue(environment);
+      tokenService.tokenNeedsRefresh.mockResolvedValue(false);
+      tokenService.getAccessToken.mockImplementationOnce(async () => {
+        environment.next({
+          getApiUrl: () => "https://transient.example.com",
+        } satisfies Partial<Environment> as Environment);
+        environment.next(initialEnvironment);
+        return "fixture_token";
+      });
+      sut.nativeFetch = jest.fn();
+
+      await expect(
+        sut.send("GET", "/config", null, testActiveUser, true, {
+          expectedApiUrl: initialEnvironment.getApiUrl(),
+        }),
+      ).rejects.toThrow("The API request's environment or sign-in changed.");
+
       expect(sut.nativeFetch).not.toHaveBeenCalled();
     });
 

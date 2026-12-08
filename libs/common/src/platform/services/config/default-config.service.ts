@@ -12,6 +12,7 @@ import {
   Observable,
   of,
   ReplaySubject,
+  scan,
   share,
   shareReplay,
   startWith,
@@ -89,8 +90,16 @@ const environmentComparer = (previous: Environment, current: Environment) => {
   return previous.getApiUrl() === current.getApiUrl();
 };
 
+function newestRequestConfig(latest: ServerConfig | null, candidate: ServerConfig | null) {
+  return candidate?.requestStartedAt != null &&
+    (latest?.requestStartedAt == null || candidate.requestStartedAt > latest.requestStartedAt)
+    ? candidate
+    : latest;
+}
+
 // FIXME: currently we are limited to api requests for active users. Update to accept a UserId and APIUrl once ApiService supports it.
 export class DefaultConfigService implements ConfigService {
+  private lastRequestStartedAt = 0;
   private failedFetchFallbackSubject = new Subject<ServerConfig | null>();
   private serverCommunicationConfigSubject = new ReplaySubject<ServerCommunicationConfig>(1);
 
@@ -101,7 +110,7 @@ export class DefaultConfigService implements ConfigService {
 
   cloudRegion$: Observable<Region>;
 
-  // Legacy writes may lag behind the last response this lookup observed.
+  // A legacy write can land out of order, even after an account switch.
   private readonly lastRolloutConfig = new Map<UserId, Map<ApiUrl, ServerConfig>>();
   private readonly activeUserRollout$: Observable<{
     userId: UserId;
@@ -286,34 +295,45 @@ export class DefaultConfigService implements ConfigService {
     apiUrl: string,
     sessionId: string | undefined,
   ): Observable<ServerConfig | null> {
-    const response$ = defer(() => this.configApiService.get(userId, apiUrl)).pipe(
-      map((response) => new ServerConfig(new ServerConfigData(response), apiUrl, sessionId)),
-      tap((config) => this.rememberRolloutConfig(userId, apiUrl, config)),
+    const response$ = defer(async () => {
+      const requestStartedAt = this.nextRequestStartedAt();
+      const response = await this.configApiService.get(userId, apiUrl, sessionId);
+      return new ServerConfig(new ServerConfigData(response), apiUrl, sessionId, requestStartedAt);
+    }).pipe(
+      map((config) => this.rememberRolloutConfig(userId, apiUrl, config)),
       catchError(() => of(null)),
       shareReplay({ bufferSize: 1, refCount: true }),
     );
     const success$ = response$.pipe(filter((config) => config != null));
     const previous = this.lastRolloutConfig.get(userId)?.get(apiUrl);
-    // A verified response outranks the legacy cache, which can still be writing older data.
-    const fallback$ =
-      previous != null && previous.requestAccountSessionId === sessionId
-        ? of(previous)
-        : defer(() => this.userConfigFor$(userId)).pipe(
-            take(1),
-            switchMap((config) =>
-              sessionId != null &&
-              config?.requestApiUrl === apiUrl &&
-              config.requestAccountSessionId === sessionId
-                ? of(config)
-                : this.globalConfigFor$(apiUrl).pipe(
-                    take(1),
-                    map((globalConfig) =>
-                      globalConfig?.requestApiUrl === apiUrl ? globalConfig : null,
-                    ),
-                  ),
+    const previousForSession = previous?.requestAccountSessionId === sessionId ? previous : null;
+    // A delayed write can appear after a newer config. Keep the newest request observed.
+    const fallback$ = defer(() => this.userConfigFor$(userId)).pipe(
+      map((config) =>
+        sessionId != null &&
+        config?.requestApiUrl === apiUrl &&
+        config.requestAccountSessionId === sessionId
+          ? config
+          : null,
+      ),
+      catchError(() => of(null)),
+      scan(newestRequestConfig, previousForSession ?? null),
+      distinctUntilChanged(),
+      tap((config) => {
+        if (config != null) {
+          this.rememberRolloutConfig(userId, apiUrl, config);
+        }
+      }),
+      switchMap((config) =>
+        config != null
+          ? of(config)
+          : this.globalConfigFor$(apiUrl).pipe(
+              map((globalConfig) => (globalConfig?.requestApiUrl === apiUrl ? globalConfig : null)),
+              catchError(() => of(null)),
+              scan(newestRequestConfig, null),
             ),
-            catchError(() => of(null)),
-          );
+      ),
+    );
     return merge(
       combineLatest([
         fallback$,
@@ -327,11 +347,25 @@ export class DefaultConfigService implements ConfigService {
     );
   }
 
-  private rememberRolloutConfig(userId: UserId, apiUrl: ApiUrl, config: ServerConfig): void {
+  private nextRequestStartedAt(): number {
+    this.lastRequestStartedAt = Math.max(Date.now(), this.lastRequestStartedAt + 1);
+    return this.lastRequestStartedAt;
+  }
+
+  private rememberRolloutConfig(
+    userId: UserId,
+    apiUrl: ApiUrl,
+    config: ServerConfig,
+  ): ServerConfig {
     const configs = this.lastRolloutConfig.get(userId);
     if (configs != null) {
-      configs.set(apiUrl, config);
-      return;
+      const previous = configs.get(apiUrl);
+      const newest =
+        previous?.requestAccountSessionId === config.requestAccountSessionId
+          ? newestRequestConfig(previous ?? null, config)
+          : config;
+      configs.set(apiUrl, newest);
+      return newest;
     }
 
     this.lastRolloutConfig.set(userId, new Map([[apiUrl, config]]));
@@ -345,6 +379,7 @@ export class DefaultConfigService implements ConfigService {
         complete: () => this.lastRolloutConfig.delete(userId),
         error: () => this.lastRolloutConfig.delete(userId),
       });
+    return config;
   }
 
   userCachedFeatureFlag$<Flag extends FeatureFlag>(key: Flag, userId: UserId) {
@@ -419,12 +454,18 @@ export class DefaultConfigService implements ConfigService {
       this.failedFetchFallbackSubject.next(fallbackConfig);
     }, SLOW_EMISSION_GUARD);
     try {
+      const requestStartedAt = this.nextRequestStartedAt();
       const apiUrl = environment.getApiUrl();
       const sessionId =
         userId == null ? undefined : await firstValueFrom(this.accountSessionId$(userId));
-      const response = await this.configApiService.get(userId, apiUrl);
+      const response = await this.configApiService.get(userId, apiUrl, sessionId);
       clearTimeout(handle);
-      const newConfig = new ServerConfig(new ServerConfigData(response), apiUrl, sessionId);
+      const newConfig = new ServerConfig(
+        new ServerConfigData(response),
+        apiUrl,
+        sessionId,
+        requestStartedAt,
+      );
 
       this.parseBootstrapConfig(response);
 

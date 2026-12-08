@@ -6,14 +6,21 @@ import { ServerConfigResponse } from "../../models/response/server-config.respon
 export class ConfigApiService implements ConfigApiServiceAbstraction {
   constructor(private apiService: ApiService) {}
 
-  async get(userId: UserId | null, expectedApiUrl: string): Promise<ServerConfigResponse> {
+  async get(
+    userId: UserId | null,
+    expectedApiUrl: string,
+    expectedAccountSessionId?: string,
+  ): Promise<ServerConfigResponse> {
     // Authentication adds extra context to config responses, if the user has an access token, we want to use it
     // We don't particularly care about ensuring the token is valid and not expired, just that it exists
     let r: any;
     if (userId == null) {
       r = await this.apiService.send("GET", "/config", null, false, true, { expectedApiUrl });
     } else {
-      r = await this.apiService.send("GET", "/config", null, userId, true, { expectedApiUrl });
+      r = await this.apiService.send("GET", "/config", null, userId, true, {
+        expectedApiUrl,
+        expectedAccountSessionId,
+      });
     }
 
     return new ServerConfigResponse(r);

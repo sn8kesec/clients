@@ -170,7 +170,10 @@ describe("ConfigService", () => {
             delete actual.utcDate;
             delete newConfig.utcDate;
 
-            expect(actual).toEqual(newConfig);
+            expect(actual).toEqual({
+              ...newConfig,
+              requestStartedAt: expect.any(Number),
+            });
           });
 
           describe("feature flag push", () => {
@@ -418,11 +421,12 @@ describe("ConfigService", () => {
       return serverConfigResponseFactory(undefined, undefined, { [rollout]: enabled });
     }
 
-    function savedRollout(enabled: boolean) {
+    function savedRollout(enabled: boolean, requestStartedAt = tooOld.getTime()) {
       const config = new ServerConfig(
         new ServerConfigData(response(enabled)),
         activeApiUrl,
         sessionId,
+        requestStartedAt,
       );
       config.utcDate = tooOld;
       return config;
@@ -479,7 +483,7 @@ describe("ConfigService", () => {
 
       expect(rolloutValue.emissions).toEqual([null]);
       expect(configApiService.get).toHaveBeenCalledTimes(1);
-      expect(configApiService.get).toHaveBeenCalledWith(userId, activeApiUrl);
+      expect(configApiService.get).toHaveBeenCalledWith(userId, activeApiUrl, sessionId);
 
       await jest.advanceTimersByTimeAsync(SLOW_EMISSION_GUARD);
       expect(rolloutValue.emissions).toEqual([null, false]);
@@ -490,7 +494,7 @@ describe("ConfigService", () => {
     });
 
     it.each(["slow", "failed"])(
-      "uses only the request's cache snapshot after a %s response",
+      "ignores an older late cache write when the response is %s",
       async (refresh) => {
         userState.nextState(savedRollout(false));
         if (refresh === "failed") {
@@ -505,8 +509,8 @@ describe("ConfigService", () => {
         }
         const value = observeRollout(userId);
 
-        // A late cache write should not change the fallback captured for this request.
-        userState.nextState(savedRollout(true));
+        // The later disk write was fetched by an earlier request.
+        userState.nextState(savedRollout(true, tooOld.getTime() - 1));
         if (refresh === "slow") {
           await jest.advanceTimersByTimeAsync(SLOW_EMISSION_GUARD - 1);
           expect(value.emissions).toEqual([null]);
@@ -614,6 +618,23 @@ describe("ConfigService", () => {
       second.unsubscribe();
     });
 
+    it("uses a newer cached denial before the fallback deadline even if an older write lands later", async () => {
+      userState.nextState(savedRollout(true));
+      configApiService.get.mockImplementation(() => new Promise(() => {}));
+      const result = observeRollout(userId);
+
+      await jest.advanceTimersByTimeAsync(SLOW_EMISSION_GUARD - 1);
+      expect(result.emissions).toEqual([null]);
+      userState.nextState(savedRollout(false, tooOld.getTime() + 1));
+      userState.nextState(savedRollout(true));
+      await jest.advanceTimersByTimeAsync(1);
+
+      expect(result.emissions).toEqual([null, false]);
+      await jest.advanceTimersByTimeAsync(RETRIEVAL_INTERVAL);
+      expect(result.emissions).toEqual([null, false, null, false]);
+      result.unsubscribe();
+    });
+
     it("does not revive a cached approval after a live denial and later timeout", async () => {
       userState.nextState(savedRollout(true));
       configApiService.get
@@ -648,7 +669,12 @@ describe("ConfigService", () => {
       expect(result.emissions).toEqual([null, true]);
 
       globalState.nextState({
-        [apiUrl(1)]: new ServerConfig(new ServerConfigData(response(false)), apiUrl(1)),
+        [apiUrl(1)]: new ServerConfig(
+          new ServerConfigData(response(false)),
+          apiUrl(1),
+          undefined,
+          tooOld.getTime(),
+        ),
       });
       activeEnvironment.next(environmentFactory(apiUrl(1)));
       await jest.advanceTimersByTimeAsync(0);

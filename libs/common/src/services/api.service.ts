@@ -1,12 +1,12 @@
 // FIXME: Update this file to be type safe and remove this and next line
 // @ts-strict-ignore
-import { firstValueFrom, map } from "rxjs";
+import { combineLatest, firstValueFrom, map, of, shareReplay } from "rxjs";
 
 // This import has been flagged as unallowed for this class. It may be involved in a circular dependency loop.
 // eslint-disable-next-line no-restricted-imports
 import { CreateCollectionRequest, UpdateCollectionRequest } from "@bitwarden/admin-console/common";
 
-import { ApiService as ApiServiceAbstraction } from "../abstractions/api.service";
+import { ApiRequestScope, ApiService as ApiServiceAbstraction } from "../abstractions/api.service";
 import { OrganizationConnectionType } from "../admin-console/enums";
 import {
   CollectionAccessDetailsResponse,
@@ -1437,84 +1437,119 @@ export class ApiService implements ApiServiceAbstraction {
     body: any,
     authedOrUserId: UserId | boolean,
     hasResponse: boolean,
-    apiUrl?: string | { expectedApiUrl: string } | null,
+    apiUrl?: string | ApiRequestScope | null,
     alterHeaders?: (headers: Headers) => void,
   ): Promise<any> {
     // We assume that if there is a UserId making the request, it is also an authenticated
     // request and we will attempt to add an access token to the request.
     const userIdMakingRequest = await this.getUserIdMakingRequest(authedOrUserId);
 
-    const expectedApiUrl = typeof apiUrl === "object" ? apiUrl?.expectedApiUrl : undefined;
-    const environment = await firstValueFrom(
+    const scope = typeof apiUrl === "object" ? apiUrl : undefined;
+    const environment$ =
       userIdMakingRequest != null
         ? this.environmentService.getEnvironment$(userIdMakingRequest)
-        : expectedApiUrl == null
+        : scope == null
           ? this.environmentService.environment$
-          : this.environmentService.globalEnvironment$,
+          : this.environmentService.globalEnvironment$;
+    const account$ =
+      scope != null && userIdMakingRequest != null ? this.accountService.activeAccount$ : of(null);
+    const requestState$ = combineLatest([environment$, account$]).pipe(
+      shareReplay({ bufferSize: 1, refCount: true }),
     );
-    const environmentApiUrl = environment.getApiUrl();
-    if (expectedApiUrl != null && expectedApiUrl !== environmentApiUrl) {
-      throw new Error("The API URL changed before the request was sent.");
-    }
+    let scopeChanged = false;
+    const scopeWatcher =
+      scope == null
+        ? null
+        : requestState$.subscribe({
+            next: ([environment, account]) => {
+              scopeChanged ||=
+                environment.getApiUrl() !== scope.expectedApiUrl ||
+                (userIdMakingRequest != null &&
+                  (account?.id !== userIdMakingRequest ||
+                    account.sessionId !== scope.expectedAccountSessionId));
+            },
+            error: () => {
+              scopeChanged = true;
+            },
+          });
 
-    const requestApiUrl =
-      typeof apiUrl === "string" && !Utils.isNullOrWhitespace(apiUrl) ? apiUrl : environmentApiUrl;
-    const requestUrl = this.buildSafeApiRequestUrl(requestApiUrl, path);
+    try {
+      const [environment] = await firstValueFrom(requestState$);
+      const environmentApiUrl = environment.getApiUrl();
+      const requireCurrentScope = () => {
+        if (scopeChanged) {
+          throw new Error("The API request's environment or sign-in changed.");
+        }
+      };
+      const requestApiUrl =
+        typeof apiUrl === "string" && !Utils.isNullOrWhitespace(apiUrl)
+          ? apiUrl
+          : environmentApiUrl;
+      const requestUrl = this.buildSafeApiRequestUrl(requestApiUrl, path);
 
-    const fetchResponse = async (): Promise<Response> => {
-      const request = await this.buildRequest(
-        method,
-        userIdMakingRequest,
-        environment,
-        hasResponse,
-        body,
-        alterHeaders,
-      );
-      if (expectedApiUrl != null) {
-        request.redirect = "error";
+      const fetchResponse = async (): Promise<Response> => {
+        requireCurrentScope();
+        const request = await this.buildRequest(
+          method,
+          userIdMakingRequest,
+          environment,
+          hasResponse,
+          body,
+          alterHeaders,
+        );
+        requireCurrentScope();
+        if (scope != null) {
+          request.redirect = "error";
+        }
+        const response = await this.fetch(this.httpOperations.createRequest(requestUrl, request));
+        requireCurrentScope();
+        return response;
+      };
+
+      let response = await fetchResponse();
+
+      // First, check to see if we were making an authenticated request and received an Unauthorized (401)
+      // response.  This could mean that we attempted to make a request with an expired access token.
+      // If so, attempt to refresh the token and try again.
+      if (
+        hasResponse &&
+        userIdMakingRequest != null &&
+        response.status === HttpStatusCode.Unauthorized
+      ) {
+        this.logService.warning(
+          "Unauthorized response received for request to " + path + ". Attempting request again.",
+        );
+        response = await fetchResponse();
       }
-      return this.fetch(this.httpOperations.createRequest(requestUrl, request));
-    };
 
-    let response = await fetchResponse();
-
-    // First, check to see if we were making an authenticated request and received an Unauthorized (401)
-    // response.  This could mean that we attempted to make a request with an expired access token.
-    // If so, attempt to refresh the token and try again.
-    if (
-      hasResponse &&
-      userIdMakingRequest != null &&
-      response.status === HttpStatusCode.Unauthorized
-    ) {
-      this.logService.warning(
-        "Unauthorized response received for request to " + path + ". Attempting request again.",
-      );
-      response = await fetchResponse();
-    }
-
-    // At this point we are processing either the initial response or the response for the retry with the refreshed
-    // access token.
-    const responseType = response.headers.get("content-type");
-    const responseIsJson = responseType != null && responseType.indexOf("application/json") !== -1;
-    const responseIsCsv = responseType != null && responseType.indexOf("text/csv") !== -1;
-    const responseIsBlob =
-      responseType != null && responseType.indexOf("application/octet-stream") !== -1;
-    const responseIsSuccess =
-      response.status === HttpStatusCode.Ok || response.status === HttpStatusCode.Created;
-    if (hasResponse && responseIsSuccess && responseIsJson) {
-      const responseJson = await response.json();
-      return responseJson;
-    } else if (hasResponse && responseIsSuccess && responseIsCsv) {
-      return await response.text();
-    } else if (hasResponse && responseIsSuccess && responseIsBlob) {
-      const disposition = response.headers.get("Content-Disposition") ?? "";
-      const match = disposition.match(/filename[^;=\n]*=((['"]).*?\2|[^;\n]*)/);
-      const fileName = match ? match[1].replace(/['"]/g, "") : "download";
-      const blob = await response.blob();
-      return { blob, fileName };
-    } else if (!responseIsSuccess && response.status !== HttpStatusCode.NoContent) {
-      const error = await this.handleApiRequestError(response, userIdMakingRequest != null);
-      return Promise.reject(error);
+      // At this point we are processing either the initial response or the response for the retry with the refreshed
+      // access token.
+      const responseType = response.headers.get("content-type");
+      const responseIsJson =
+        responseType != null && responseType.indexOf("application/json") !== -1;
+      const responseIsCsv = responseType != null && responseType.indexOf("text/csv") !== -1;
+      const responseIsBlob =
+        responseType != null && responseType.indexOf("application/octet-stream") !== -1;
+      const responseIsSuccess =
+        response.status === HttpStatusCode.Ok || response.status === HttpStatusCode.Created;
+      if (hasResponse && responseIsSuccess && responseIsJson) {
+        const responseJson = await response.json();
+        requireCurrentScope();
+        return responseJson;
+      } else if (hasResponse && responseIsSuccess && responseIsCsv) {
+        return await response.text();
+      } else if (hasResponse && responseIsSuccess && responseIsBlob) {
+        const disposition = response.headers.get("Content-Disposition") ?? "";
+        const match = disposition.match(/filename[^;=\n]*=((['"]).*?\2|[^;\n]*)/);
+        const fileName = match ? match[1].replace(/['"]/g, "") : "download";
+        const blob = await response.blob();
+        return { blob, fileName };
+      } else if (!responseIsSuccess && response.status !== HttpStatusCode.NoContent) {
+        const error = await this.handleApiRequestError(response, userIdMakingRequest != null);
+        return Promise.reject(error);
+      }
+    } finally {
+      scopeWatcher?.unsubscribe();
     }
   }
 
