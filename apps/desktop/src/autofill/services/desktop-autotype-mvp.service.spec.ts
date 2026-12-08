@@ -260,6 +260,28 @@ describe("DesktopAutotypeMvpService", () => {
       );
     });
 
+    it("invalidates pending credentials when the service is destroyed", async () => {
+      autotypeEnabledSubject.next(true);
+      cipherViewsSubject.next([
+        {
+          login: { username: "user", password: "pass", uris: [{ uri: "apptitle://login" }] },
+        },
+      ]);
+      await service.init();
+
+      const callback = jest.fn();
+      const listen = jest.mocked(global.ipc.autofill.autotypeMvp.listenRequest);
+      const request = listen.mock.calls[0][0]("Login", callback);
+      service.ngOnDestroy();
+      await request;
+
+      expect(global.ipc.autofill.autotypeMvp.toggle).toHaveBeenLastCalledWith(false);
+      expect(callback).toHaveBeenCalledWith(
+        Error("The active vault changed during autotype."),
+        null,
+      );
+    });
+
     it("disables autotype and refuses requests when vault status fails", async () => {
       autotypeEnabledSubject.next(true);
       await service.init();

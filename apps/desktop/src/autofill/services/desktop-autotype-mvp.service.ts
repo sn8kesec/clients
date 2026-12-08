@@ -6,6 +6,7 @@ import {
   concatMap,
   distinctUntilChanged,
   filter,
+  finalize,
   firstValueFrom,
   map,
   Observable,
@@ -164,6 +165,11 @@ export class DesktopAutotypeMvpService implements OnDestroy {
           return combineLatest([this.autotypeEnabledUserSetting$, status$]);
         }),
         takeUntil(this.destroy$),
+        finalize(() => {
+          enabled = false;
+          generation++;
+          ipc.autofill.autotypeMvp.toggle(false);
+        }),
       )
       .subscribe({
         next: ([setting, status]) => {
@@ -175,9 +181,6 @@ export class DesktopAutotypeMvpService implements OnDestroy {
           }
         },
         error: () => {
-          enabled = false;
-          generation++;
-          ipc.autofill.autotypeMvp.toggle(false);
           this.logService.error(
             "Autotype disabled because the active vault status could not be read.",
           );
