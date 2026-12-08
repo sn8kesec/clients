@@ -47,9 +47,7 @@ describe("ConfigService", () => {
   const configApiService = mock<ConfigApiServiceAbstraction>();
   const environmentService = mock<EnvironmentService>();
   const logService = mock<LogService>();
-  const authService = mock<AuthService>({
-    authStatusFor$: (userId) => of(AuthenticationStatus.Unlocked),
-  });
+  const authService = mock<AuthService>();
   const sdkService = mock<SdkService>();
   let stateProvider: FakeStateProvider;
   let globalState: FakeGlobalState<Record<ApiUrl, ServerConfig>>;
@@ -60,6 +58,7 @@ describe("ConfigService", () => {
   const tooOld = new Date(Date.now() - 1.1 * RETRIEVAL_INTERVAL);
 
   beforeEach(() => {
+    authService.authStatusFor$.mockReturnValue(of(AuthenticationStatus.Unlocked));
     stateProvider = new FakeStateProvider(accountService);
     globalState = stateProvider.global.getFake(GLOBAL_SERVER_CONFIGURATIONS);
     userState = stateProvider.singleUser.getFake(userId, USER_SERVER_CONFIG);
@@ -146,7 +145,7 @@ describe("ConfigService", () => {
 
         describe("fetch success", () => {
           const response = serverConfigResponseFactory();
-          const newConfig = new ServerConfig(new ServerConfigData(response));
+          const newConfig = new ServerConfig(new ServerConfigData(response), activeApiUrl);
 
           beforeEach(() => {
             configApiService.get.mockResolvedValue(response);
@@ -416,9 +415,8 @@ describe("ConfigService", () => {
     }
 
     function savedRollout(enabled: boolean) {
-      const config = new ServerConfig(new ServerConfigData(response(enabled)));
+      const config = new ServerConfig(new ServerConfigData(response(enabled)), activeApiUrl);
       config.utcDate = tooOld;
-      config.environment.api = activeApiUrl;
       return config;
     }
 
@@ -434,6 +432,9 @@ describe("ConfigService", () => {
       jest.useFakeTimers();
       await accountService.addAccount(otherUserId, mockAccountInfoWith({ name: "Other" }));
       await accountService.switchAccount(userId);
+      authService.authStatusFor$.mockReturnValue(
+        new BehaviorSubject(AuthenticationStatus.Unlocked),
+      );
       environmentService.globalEnvironment$ = of(environmentFactory(activeApiUrl));
       activeEnvironment = new BehaviorSubject(environmentFactory(activeApiUrl));
       environmentService.getEnvironment$.mockImplementation((id) =>
@@ -634,12 +635,68 @@ describe("ConfigService", () => {
       await jest.advanceTimersByTimeAsync(0);
       expect(result.emissions).toEqual([null, true]);
 
-      globalState.nextState({ [apiUrl(1)]: savedRollout(false) });
+      globalState.nextState({
+        [apiUrl(1)]: new ServerConfig(new ServerConfigData(response(false)), apiUrl(1)),
+      });
       activeEnvironment.next(environmentFactory(apiUrl(1)));
       await jest.advanceTimersByTimeAsync(0);
       expect(result.emissions).toEqual([null, true, null, false]);
       result.unsubscribe();
     });
+
+    it("rejects unverified and mismatched cache origins even when the response advertises the current API URL", async () => {
+      const data = new ServerConfigData(response(true));
+      data.environment.api = activeApiUrl;
+      userState.nextState(
+        ServerConfig.fromJSON(JSON.parse(JSON.stringify(new ServerConfig(data)))),
+      );
+      globalState.nextState({
+        [activeApiUrl]: ServerConfig.fromJSON(
+          JSON.parse(JSON.stringify(new ServerConfig(data, apiUrl(1)))),
+        ),
+      });
+      configApiService.get.mockRejectedValue(new Error("offline"));
+
+      const result = observeRollout(userId);
+      await jest.advanceTimersByTimeAsync(SLOW_EMISSION_GUARD);
+
+      expect(result.emissions).toEqual([null]);
+      result.unsubscribe();
+    });
+
+    it.each(["an inactive account", "an unsubscribed reader"])(
+      "forgets live approval on logout with %s",
+      async (scope) => {
+        const authStatus = new BehaviorSubject(AuthenticationStatus.Unlocked);
+        authService.authStatusFor$.mockImplementation((id) =>
+          id === userId ? authStatus : of(AuthenticationStatus.Unlocked),
+        );
+        configApiService.get.mockResolvedValueOnce(response(true));
+        configApiService.get.mockRejectedValue(new Error("offline"));
+
+        const first = observeRollout(userId);
+        await jest.advanceTimersByTimeAsync(0);
+        expect(first.emissions).toEqual([null, true]);
+
+        if (scope === "an inactive account") {
+          await accountService.switchAccount(otherUserId);
+        } else {
+          first.unsubscribe();
+        }
+        authStatus.next(AuthenticationStatus.LoggedOut);
+        authStatus.next(AuthenticationStatus.Unlocked);
+        await accountService.switchAccount(userId);
+        const second = observeRollout(userId);
+        await jest.advanceTimersByTimeAsync(SLOW_EMISSION_GUARD);
+
+        expect(second.emissions).toEqual([null]);
+        if (scope === "an inactive account") {
+          expect(first.emissions).toEqual([null, true, null]);
+          first.unsubscribe();
+        }
+        second.unsubscribe();
+      },
+    );
 
     it("emits related flags atomically and clears them when the vault locks", async () => {
       const ga = FeatureFlag.WindowsDesktopAutotypeGA;

@@ -87,7 +87,7 @@ export abstract class ApiService {
     body: any,
     authed: true,
     hasResponse: boolean,
-    apiUrl?: string | null,
+    apiUrl?: string | { expectedApiUrl: string } | null,
     alterHeaders?: (header: Headers) => void,
   ): Promise<any>;
 
@@ -98,7 +98,7 @@ export abstract class ApiService {
     body: any,
     authed: false,
     hasResponse: boolean,
-    apiUrl?: string | null,
+    apiUrl?: string | { expectedApiUrl: string } | null,
     alterHeaders?: (header: Headers) => void,
   ): Promise<any>;
 
@@ -109,7 +109,7 @@ export abstract class ApiService {
     body: any,
     userId: UserId,
     hasResponse: boolean,
-    apiUrl?: string | null,
+    apiUrl?: string | { expectedApiUrl: string } | null,
     alterHeaders?: (headers: Headers) => void,
   ): Promise<any>;
 

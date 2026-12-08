@@ -123,7 +123,9 @@ describe("ApiService", () => {
 
       sut.nativeFetch = nativeFetch;
 
-      const response = await sut.send("GET", "/something", null, true, true, null, null);
+      const response = await sut.send("GET", "/something", null, true, true, {
+        expectedApiUrl: "https://authed.example.com",
+      });
 
       expect(nativeFetch).toHaveBeenCalledTimes(1);
       const request = nativeFetch.mock.calls[0][0];
@@ -140,6 +142,24 @@ describe("ApiService", () => {
       expect(request.headers.get("Authorization")).toBe("Bearer access_token");
       // The response body
       expect(response).toEqual({ hello: "world" });
+    });
+
+    it("rejects a changed environment before sending an authenticated request", async () => {
+      environmentService.getEnvironment$.mockReturnValue(
+        of({
+          getApiUrl: () => "https://new.example.com",
+        } satisfies Partial<Environment> as Environment),
+      );
+      sut.nativeFetch = jest.fn();
+
+      await expect(
+        sut.send("GET", "/config", null, testActiveUser, true, {
+          expectedApiUrl: "https://previous.example.com",
+        }),
+      ).rejects.toThrow("The API URL changed before the request was sent.");
+
+      expect(tokenService.getAccessToken).not.toHaveBeenCalled();
+      expect(sut.nativeFetch).not.toHaveBeenCalled();
     });
 
     it("authenticates with non-active user when user is passed in", async () => {

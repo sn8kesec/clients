@@ -28,7 +28,10 @@ export class ServerConfig {
   push: PushConfig;
   settings: ServerSettings;
 
-  constructor(serverConfigData: ServerConfigData) {
+  constructor(
+    serverConfigData: ServerConfigData,
+    readonly requestApiUrl?: string,
+  ) {
     this.version = serverConfigData.version;
     this.gitHash = serverConfigData.gitHash;
     this.server = serverConfigData.server;
@@ -64,6 +67,6 @@ export class ServerConfig {
       return null;
     }
 
-    return new ServerConfig(obj);
+    return new ServerConfig(obj, obj.requestApiUrl);
   }
 }

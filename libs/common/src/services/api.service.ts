@@ -1437,7 +1437,7 @@ export class ApiService implements ApiServiceAbstraction {
     body: any,
     authedOrUserId: UserId | boolean,
     hasResponse: boolean,
-    apiUrl?: string | null,
+    apiUrl?: string | { expectedApiUrl: string } | null,
     alterHeaders?: (headers: Headers) => void,
   ): Promise<any> {
     // We assume that if there is a UserId making the request, it is also an authenticated
@@ -1449,9 +1449,18 @@ export class ApiService implements ApiServiceAbstraction {
         ? this.environmentService.environment$
         : this.environmentService.getEnvironment$(userIdMakingRequest),
     );
-    apiUrl = Utils.isNullOrWhitespace(apiUrl) ? environment.getApiUrl() : apiUrl;
+    const environmentApiUrl = environment.getApiUrl();
+    if (
+      apiUrl != null &&
+      typeof apiUrl === "object" &&
+      apiUrl.expectedApiUrl !== environmentApiUrl
+    ) {
+      throw new Error("The API URL changed before the request was sent.");
+    }
 
-    const requestUrl = await this.buildSafeApiRequestUrl(apiUrl, path);
+    const requestApiUrl =
+      typeof apiUrl === "string" && !Utils.isNullOrWhitespace(apiUrl) ? apiUrl : environmentApiUrl;
+    const requestUrl = this.buildSafeApiRequestUrl(requestApiUrl, path);
 
     let request = await this.buildRequest(
       method,

@@ -208,11 +208,6 @@ export class DefaultConfigService implements ConfigService {
           return of(null);
         }
         return defer(() => this.authService.authStatusFor$(userId)).pipe(
-          tap((status) => {
-            if (status === AuthenticationStatus.LoggedOut) {
-              this.lastRolloutConfig.delete(userId);
-            }
-          }),
           map((status) => status === AuthenticationStatus.Unlocked),
           distinctUntilChanged(),
           switchMap((unlocked) =>
@@ -274,13 +269,9 @@ export class DefaultConfigService implements ConfigService {
   }
 
   private readRolloutConfig$(userId: UserId, apiUrl: string): Observable<ServerConfig | null> {
-    const response$ = defer(() => this.configApiService.get(userId)).pipe(
-      map((response) => new ServerConfig(new ServerConfigData(response))),
-      tap((config) => {
-        const configs = this.lastRolloutConfig.get(userId) ?? new Map<ApiUrl, ServerConfig>();
-        configs.set(apiUrl, config);
-        this.lastRolloutConfig.set(userId, configs);
-      }),
+    const response$ = defer(() => this.configApiService.get(userId, apiUrl)).pipe(
+      map((response) => new ServerConfig(new ServerConfigData(response), apiUrl)),
+      tap((config) => this.rememberRolloutConfig(userId, apiUrl, config)),
       catchError(() => of(null)),
       shareReplay({ bufferSize: 1, refCount: true }),
     );
@@ -293,9 +284,14 @@ export class DefaultConfigService implements ConfigService {
         : defer(() => this.userConfigFor$(userId)).pipe(
             take(1),
             switchMap((config) =>
-              config?.environment?.api === apiUrl
+              config?.requestApiUrl === apiUrl
                 ? of(config)
-                : this.globalConfigFor$(apiUrl).pipe(take(1)),
+                : this.globalConfigFor$(apiUrl).pipe(
+                    take(1),
+                    map((globalConfig) =>
+                      globalConfig?.requestApiUrl === apiUrl ? globalConfig : null,
+                    ),
+                  ),
             ),
             catchError(() => of(null)),
           );
@@ -310,6 +306,26 @@ export class DefaultConfigService implements ConfigService {
       ),
       success$,
     );
+  }
+
+  private rememberRolloutConfig(userId: UserId, apiUrl: ApiUrl, config: ServerConfig): void {
+    const configs = this.lastRolloutConfig.get(userId);
+    if (configs != null) {
+      configs.set(apiUrl, config);
+      return;
+    }
+
+    this.lastRolloutConfig.set(userId, new Map([[apiUrl, config]]));
+    // Keep observing logout after this account or the rollout reader loses its last subscriber.
+    defer(() => this.authService.authStatusFor$(userId))
+      .pipe(
+        filter((status) => status === AuthenticationStatus.LoggedOut),
+        take(1),
+      )
+      .subscribe({
+        complete: () => this.lastRolloutConfig.delete(userId),
+        error: () => this.lastRolloutConfig.delete(userId),
+      });
   }
 
   userCachedFeatureFlag$<Flag extends FeatureFlag>(key: Flag, userId: UserId) {
@@ -378,17 +394,16 @@ export class DefaultConfigService implements ConfigService {
     environment: Environment,
     fallbackConfig: ServerConfig | null,
   ): Promise<void> {
+    // A slow config request should leave the existing flags available while it finishes.
+    const handle = setTimeout(() => {
+      this.logService.info("Environment did not respond in time, emitting previous config.");
+      this.failedFetchFallbackSubject.next(fallbackConfig);
+    }, SLOW_EMISSION_GUARD);
     try {
-      // Feature flags often have a big impact on user experience, lets ensure we return some value
-      // somewhat quickly even though it may not be accurate, we won't cancel the HTTP request
-      // though so that hopefully it can have finished and hydrated a more accurate value.
-      const handle = setTimeout(() => {
-        this.logService.info("Environment did not respond in time, emitting previous config.");
-        this.failedFetchFallbackSubject.next(fallbackConfig);
-      }, SLOW_EMISSION_GUARD);
-      const response = await this.configApiService.get(userId);
+      const apiUrl = environment.getApiUrl();
+      const response = await this.configApiService.get(userId, apiUrl);
       clearTimeout(handle);
-      const newConfig = new ServerConfig(new ServerConfigData(response));
+      const newConfig = new ServerConfig(new ServerConfigData(response), apiUrl);
 
       this.parseBootstrapConfig(response);
 
@@ -404,7 +419,7 @@ export class DefaultConfigService implements ConfigService {
       if (userId == null) {
         // update global state with new pulled config
         await this.stateProvider.getGlobal(GLOBAL_SERVER_CONFIGURATIONS).update((configs) => {
-          return { ...configs, [environment.getApiUrl()]: newConfig };
+          return { ...configs, [apiUrl]: newConfig };
         });
       } else {
         // The SDK client must hold the new flags before anything observing the stored config reacts.
@@ -413,6 +428,7 @@ export class DefaultConfigService implements ConfigService {
         await this.stateProvider.setUserState(USER_SERVER_CONFIG, newConfig, userId);
       }
     } catch (e) {
+      clearTimeout(handle);
       // mutate error to be handled by catchError
       this.logService.error(`Unable to fetch ServerConfig from ${environment.getApiUrl()}`, e);
       // Emit the existing config
