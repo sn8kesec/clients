@@ -281,7 +281,12 @@ export class SettingsDialogComponent implements OnInit {
   async ngOnInit() {
     void this.loadPasskeyProviderSetting();
 
-    // Autotype is for Windows initially
+    const isMacAutotypeSupported = this.isMac && !this.platformUtilsService.isMacAppStore();
+    if (isMacAutotypeSupported) {
+      this.showEnableAutotype.set(true);
+    }
+
+    // Windows keeps its rollout and Premium rules.
     if (this.isWindows) {
       autotypeFeatureFlagState$(this.configService)
         .pipe(takeUntilDestroyed(this.destroyRef))
@@ -339,6 +344,10 @@ export class SettingsDialogComponent implements OnInit {
       locale: await firstValueFrom(this.i18nService.userSetLocale$),
     };
     this.form.setValue(initialValues, { emitEvent: false });
+
+    if (isMacAutotypeSupported) {
+      this.form.controls.enableAutotype.enable({ emitEvent: false }); // MVP, delete with PM-41067
+    }
 
     if (this.isWindows) {
       this.billingAccountProfileStateService
@@ -846,7 +855,7 @@ export class SettingsDialogComponent implements OnInit {
   }
 
   private getFormattedAutotypeShortcutText(shortcut: string[]) {
-    return shortcut ? formatAutotypeShortcut(shortcut) : null;
+    return shortcut ? formatAutotypeShortcut(shortcut, this.isMac) : null;
   }
 
   static open(dialogService: DialogService) {

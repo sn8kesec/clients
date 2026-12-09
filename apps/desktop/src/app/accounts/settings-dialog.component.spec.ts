@@ -1259,33 +1259,63 @@ describe("SettingsDialogComponent", () => {
   });
 
   describe("desktop autotype", () => {
-    it("autotype should be hidden on mac os", async () => {
-      // Set OS
+    it("shows and enables the MVP autotype control on non-MAS macOS and keeps GA hidden", async () => {
       platformUtilsService.getDevice.mockReturnValue(DeviceType.MacOsDesktop);
+      platformUtilsService.isMacAppStore.mockReturnValue(false);
+      billingAccountProfileStateService.hasPremiumFromAnySource$.mockReturnValue(of(false));
+      desktopAutotypeMvpService.autotypeKeyboardShortcut$ = of(["Super", "Shift", "B"]);
+      configService.getFeatureFlag$.mockImplementation((flag) =>
+        of(flag === FeatureFlag.WindowsDesktopAutotypeGA),
+      );
 
-      // Recreate component to apply the correct device
       fixture = TestBed.createComponent(SettingsDialogComponent);
       component = fixture.componentInstance;
 
       await component.ngOnInit();
       fixture.detectChanges();
 
-      // `enableAutotype` input shouldn't be found
       const enableAutotypeInput = fixture.debugElement.query(
         By.css("input[formControlName='enableAutotype']"),
       );
-      expect(enableAutotypeInput).toBeNull();
+      expect(enableAutotypeInput).not.toBeNull();
+      expect((component as any).showEnableAutotype()).toBe(true);
+      expect((component as any).form.controls.enableAutotype.enabled).toBe(true);
+      expect((component as any).form.controls.autotypeShortcut.value).toBe("Cmd + Shift + B");
 
-      // `showEnableAutotype` signal should be false
-      expect((component as any).showEnableAutotype()).toBe(false);
-
-      // `enableAutotypeGa` input shouldn't be found
+      // GA autotype stays Windows-only because DesktopAutotypeService returns early on macOS.
       const enableAutotypeGaInput = fixture.debugElement.query(
         By.css("input[formControlName='enableAutotypeGa']"),
       );
       expect(enableAutotypeGaInput).toBeNull();
+      expect((component as any).showEnableAutotypeGa()).toBe(false);
+    });
 
-      // `showEnableAutotypeGa` signal should be false
+    it("hides autotype controls on Mac App Store builds", async () => {
+      platformUtilsService.getDevice.mockReturnValue(DeviceType.MacOsDesktop);
+      platformUtilsService.isMacAppStore.mockReturnValue(true);
+
+      fixture = TestBed.createComponent(SettingsDialogComponent);
+      component = fixture.componentInstance;
+
+      await component.ngOnInit();
+      fixture.detectChanges();
+
+      expect((component as any).showEnableAutotype()).toBe(false);
+      expect((component as any).form.controls.enableAutotype.disabled).toBe(true);
+      expect((component as any).showEnableAutotypeGa()).toBe(false);
+    });
+
+    it("hides autotype controls on linux", async () => {
+      platformUtilsService.getDevice.mockReturnValue(DeviceType.LinuxDesktop);
+
+      fixture = TestBed.createComponent(SettingsDialogComponent);
+      component = fixture.componentInstance;
+
+      await component.ngOnInit();
+      fixture.detectChanges();
+
+      expect((component as any).showEnableAutotype()).toBe(false);
+      expect((component as any).form.controls.enableAutotype.disabled).toBe(true);
       expect((component as any).showEnableAutotypeGa()).toBe(false);
     });
 

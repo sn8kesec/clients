@@ -2,10 +2,13 @@
 
 import { Injectable, OnDestroy } from "@angular/core";
 import {
+  catchError,
   combineLatest,
   concatMap,
+  defer,
   distinctUntilChanged,
   filter,
+  finalize,
   firstValueFrom,
   map,
   Observable,
@@ -24,14 +27,11 @@ import { autotypeFeatureFlagState$ } from "@bitwarden/common/desktop-native/serv
 import { DeviceType } from "@bitwarden/common/enums";
 import { ConfigService } from "@bitwarden/common/platform/abstractions/config/config.service";
 import { PlatformUtilsService } from "@bitwarden/common/platform/abstractions/platform-utils.service";
-import {
-  GlobalStateProvider,
-  AUTOTYPE_SETTINGS_DISK,
-  KeyDefinition,
-} from "@bitwarden/common/platform/state";
 import { CipherService } from "@bitwarden/common/vault/abstractions/cipher.service";
+import { CipherRepromptType } from "@bitwarden/common/vault/enums/cipher-reprompt-type";
 import { CipherView } from "@bitwarden/common/vault/models/view/cipher.view";
 import { LogService } from "@bitwarden/logging";
+import { AUTOTYPE_SETTINGS_DISK, GlobalStateProvider, KeyDefinition } from "@bitwarden/state";
 import { UserId } from "@bitwarden/user-core";
 
 import { AutotypeConfig } from "../models/autotype-config";
@@ -50,7 +50,7 @@ export type Result<T, E = Error> = [E, null] | [null, T];
 
 /*
   Valid windows shortcut keys: Control, Alt, Super, Shift, letters A - Z
-  Valid macOS shortcut keys: Control, Alt, Command, Shift, letters A - Z
+  Valid macOS shortcut keys: Control, Alt, Super (Command), Shift, letters A - Z
 
   See Electron keyboard shortcut docs for more info:
   https://www.electronjs.org/docs/latest/tutorial/keyboard-shortcuts
@@ -70,7 +70,6 @@ export class DesktopAutotypeMvpService implements OnDestroy {
     AUTOTYPE_KEYBOARD_SHORTCUT,
   );
 
-  // if the user's account is Premium
   private readonly isPremiumAccount$: Observable<boolean>;
 
   // The enabled/disabled state from the user settings menu
@@ -113,11 +112,49 @@ export class DesktopAutotypeMvpService implements OnDestroy {
   }
 
   async init() {
-    // Currently Autotype is only supported for Windows
-    if (this.platformUtilsService.getDevice() !== DeviceType.WindowsDesktop) {
+    // Autotype is supported for Windows and non-MAS macOS (Mac App Store builds run in
+    // the App Sandbox where Accessibility-based autotype is unavailable).
+    const device = this.platformUtilsService.getDevice();
+    if (
+      device !== DeviceType.WindowsDesktop &&
+      (device !== DeviceType.MacOsDesktop || this.platformUtilsService.isMacAppStore())
+    ) {
       return;
     }
 
+    if (device === DeviceType.WindowsDesktop) {
+      this.initWindowsRequestHandling();
+    }
+
+    // listen for changes in keyboard shortcut settings
+    this.autotypeKeyboardShortcut$
+      .pipe(
+        concatMap(async (keyboardShortcut) => {
+          const config: AutotypeConfig = {
+            keyboardShortcut,
+          };
+          ipc.autofill.autotypeMvp.configure(config);
+        }),
+        takeUntil(this.destroy$),
+      )
+      .subscribe();
+
+    if (device === DeviceType.WindowsDesktop) {
+      this.autotypeFeatureEnabled$
+        .pipe(
+          concatMap(async (enabled) => {
+            ipc.autofill.autotypeMvp.toggle(enabled);
+          }),
+          takeUntil(this.destroy$),
+        )
+        .subscribe();
+      return;
+    }
+
+    this.initMacRequestHandling();
+  }
+
+  private initWindowsRequestHandling(): void {
     ipc.autofill.autotypeMvp.listenRequest(async (windowTitle, callback) => {
       const possibleCiphers = await this.matchCiphersToWindowTitle(windowTitle);
       const firstCipher = possibleCiphers?.at(0);
@@ -147,28 +184,89 @@ export class DesktopAutotypeMvpService implements OnDestroy {
         takeUntil(this.destroy$),
       )
       .subscribe();
+  }
 
-    // listen for changes in keyboard shortcut settings
-    this.autotypeKeyboardShortcut$
+  private initMacRequestHandling(): void {
+    let activeUserId: UserId | undefined;
+    let enabled: boolean | undefined;
+    let generation = 0;
+    this.accountService.activeAccount$
       .pipe(
-        concatMap(async (keyboardShortcut) => {
-          const config: AutotypeConfig = {
-            keyboardShortcut,
-          };
-          ipc.autofill.autotypeMvp.configure(config);
+        map((account) => account?.id),
+        distinctUntilChanged(),
+        switchMap((userId) => {
+          // Invalidate queued replies and native input even when both accounts are unlocked.
+          if (enabled === true) {
+            ipc.autofill.autotypeMvp.toggle(false);
+          }
+          activeUserId = userId;
+          enabled = undefined;
+          generation++;
+          return defer(() => {
+            const status$ =
+              userId == null
+                ? of(AuthenticationStatus.LoggedOut)
+                : this.authService.authStatusFor$(userId);
+            return combineLatest([this.autotypeEnabledUserSetting$, status$]).pipe(
+              map(([setting, status]) => setting && status === AuthenticationStatus.Unlocked),
+            );
+          }).pipe(
+            // Fail closed until the next account switch can resubscribe to its own state.
+            catchError(() => {
+              this.logService.error(
+                "Autotype disabled because the active vault status or eligibility could not be read.",
+              );
+              return of(false);
+            }),
+          );
         }),
         takeUntil(this.destroy$),
-      )
-      .subscribe();
-
-    this.autotypeFeatureEnabled$
-      .pipe(
-        concatMap(async (enabled) => {
-          ipc.autofill.autotypeMvp.toggle(enabled);
+        finalize(() => {
+          enabled = false;
+          generation++;
+          ipc.autofill.autotypeMvp.toggle(false);
         }),
-        takeUntil(this.destroy$),
       )
-      .subscribe();
+      .subscribe({
+        next: (nextEnabled) => {
+          if (nextEnabled !== enabled) {
+            enabled = nextEnabled;
+            generation++;
+            ipc.autofill.autotypeMvp.toggle(enabled);
+          }
+        },
+        error: () => {
+          this.logService.error(
+            "Autotype disabled because the active vault status could not be read.",
+          );
+        },
+      });
+
+    ipc.autofill.autotypeMvp.listenRequest(async (windowTitle, callback) => {
+      const requestGeneration = generation;
+      const userId = activeUserId;
+      if (!enabled || userId == null) {
+        callback(Error("Autotype requires an unlocked vault."), null);
+        return;
+      }
+
+      try {
+        const matches = await this.matchCiphersToWindowTitle(windowTitle, userId);
+        if (!enabled || requestGeneration !== generation) {
+          callback(Error("The active vault changed during autotype."), null);
+          return;
+        }
+        if (matches.length > 1) {
+          callback(Error("More than one vault item matches the window."), null);
+          return;
+        }
+
+        const [error, vaultData] = getAutotypeVaultData(matches[0], true);
+        callback(error, vaultData);
+      } catch {
+        callback(Error("Could not read the active vault for autotype."), null);
+      }
+    });
   }
 
   // Returns an observable that represents whether autotype is enabled for the current user.
@@ -207,31 +305,34 @@ export class DesktopAutotypeMvpService implements OnDestroy {
     await this.autotypeKeyboardShortcut.update(() => keyboardShortcut);
   }
 
-  async matchCiphersToWindowTitle(windowTitle: string): Promise<CipherView[]> {
+  async matchCiphersToWindowTitle(windowTitle: string, userId?: UserId): Promise<CipherView[]> {
     const URI_PREFIX = "apptitle://";
     windowTitle = windowTitle.toLowerCase();
 
     const ciphers = await firstValueFrom(
-      this.accountService.activeAccount$.pipe(
-        map((account) => account?.id),
-        filter((userId): userId is UserId => userId != null),
-        switchMap((userId) => this.cipherService.cipherViews$(userId)),
-      ),
+      userId != null
+        ? this.cipherService.cipherViews$(userId)
+        : this.accountService.activeAccount$.pipe(
+            map((account) => account?.id),
+            filter((userId): userId is UserId => userId != null),
+            switchMap((userId) => this.cipherService.cipherViews$(userId)),
+          ),
     );
 
-    const possibleCiphers = ciphers.filter((c) => {
+    const possibleCiphers = (userId == null ? ciphers : (ciphers ?? [])).filter((c) => {
       return (
         c.login?.username &&
         c.login?.password &&
         c.deletedDate == null &&
-        c.login?.uris.some((u) => {
+        (userId == null || c.archivedDate == null) &&
+        (userId == null ? c.login.uris : (c.login.uris ?? [])).some((u) => {
           if (u.uri?.indexOf(URI_PREFIX) !== 0) {
             return false;
           }
 
           const uri = u.uri.substring(URI_PREFIX.length).toLowerCase();
 
-          return windowTitle.indexOf(uri) > -1;
+          return (userId == null || uri.trim().length > 0) && windowTitle.includes(uri);
         })
       );
     });
@@ -251,9 +352,15 @@ export class DesktopAutotypeMvpService implements OnDestroy {
  */
 export function getAutotypeVaultData(
   cipherView: CipherView | undefined,
+  requireNoReprompt = false,
 ): Result<AutotypeVaultData> {
   if (!cipherView) {
     return [Error("No matching vault item."), null];
+  } else if (
+    requireNoReprompt &&
+    (cipherView.reprompt ?? CipherRepromptType.None) !== CipherRepromptType.None
+  ) {
+    return [Error("The matching vault item requires a password reprompt."), null];
   } else if (cipherView.login.username === undefined || cipherView.login.password === undefined) {
     return [Error("Vault item is undefined."), null];
   } else {

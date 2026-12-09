@@ -430,8 +430,10 @@ name = "autotype"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "core-foundation",
  "dirs",
  "itertools",
+ "libc",
  "mockall",
  "serial_test",
  "tracing",

@@ -13,7 +13,9 @@ import {
   autotypeGaShortcutFromText,
   isAutotypeGaShortcut,
 } from "@bitwarden/common/desktop-native/models/autotype-ga-policy.data";
+import { DeviceType } from "@bitwarden/common/enums";
 import { I18nService } from "@bitwarden/common/platform/abstractions/i18n.service";
+import { PlatformUtilsService } from "@bitwarden/common/platform/abstractions/platform-utils.service";
 import { Utils } from "@bitwarden/common/platform/misc/utils";
 import {
   AsyncActionsModule,
@@ -32,17 +34,27 @@ const DISPLAY_KEY_NAMES: Record<string, string> = {
   Super: "Win",
 };
 
+const MAC_DISPLAY_KEY_NAMES: Record<string, string> = {
+  Control: "Ctrl",
+  Super: "Cmd",
+};
+
 /** Formats stored keys for display, e.g. ["Control", "Alt", "L"] as "Ctrl + Alt + L". */
-export function formatAutotypeShortcut(keys: readonly string[]): string {
-  return keys.map((key) => DISPLAY_KEY_NAMES[key] ?? key).join(" + ");
+export function formatAutotypeShortcut(keys: readonly string[], isMac = false): string {
+  const names = isMac ? MAC_DISPLAY_KEY_NAMES : DISPLAY_KEY_NAMES;
+  return keys.map((key) => names[key] ?? key).join(" + ");
 }
 
-function shortcutLetter(event: KeyboardEvent): string | null {
-  return /^[a-z]$/i.test(event.key) ? event.key.toUpperCase() : null;
+function shortcutLetter(event: KeyboardEvent, isMac: boolean): string | null {
+  if (/^[a-z]$/i.test(event.key)) {
+    return event.key.toUpperCase();
+  }
+  // Option can produce a symbol or a dead key on macOS.
+  return isMac && event.altKey ? (/^Key([A-Z])$/.exec(event.code)?.[1] ?? null) : null;
 }
 
 /** One or two of Ctrl, Alt, or Win, plus a letter. The command key is stored as Super. */
-export function captureAutotypeShortcut(event: KeyboardEvent): string[] | null {
+export function captureAutotypeShortcut(event: KeyboardEvent, isMac = false): string[] | null {
   const hasCtrl = event.ctrlKey;
   const hasAlt = event.altKey;
   const hasShift = event.shiftKey;
@@ -56,7 +68,7 @@ export function captureAutotypeShortcut(event: KeyboardEvent): string[] | null {
     return null;
   }
 
-  const letter = shortcutLetter(event);
+  const letter = shortcutLetter(event, isMac);
   if (letter == null) {
     return null;
   }
@@ -100,6 +112,10 @@ export class AutotypeShortcutComponent {
   private readonly dialogRef = inject<DialogRef<string[]>>(DialogRef, { optional: true });
   private readonly formBuilder = inject(FormBuilder);
   private readonly i18nService = inject(I18nService);
+  private readonly platformUtilsService = inject(PlatformUtilsService, { optional: true });
+
+  // Super is stored on every platform but displayed as Cmd on macOS, matching the settings list.
+  readonly isMac = this.platformUtilsService?.getDevice() === DeviceType.MacOsDesktop;
 
   private shortcutArray: string[] = [];
 
@@ -114,7 +130,7 @@ export class AutotypeShortcutComponent {
       untracked(() => {
         this.shortcutArray = keys;
         this.setShortcutForm.controls.shortcut.setValue(
-          keys.length > 0 ? formatAutotypeShortcut(keys) : "",
+          keys.length > 0 ? formatAutotypeShortcut(keys, this.isMac) : "",
         );
       });
     });
@@ -154,11 +170,11 @@ export class AutotypeShortcutComponent {
       return;
     }
 
-    const keys = captureAutotypeShortcut(event);
+    const keys = captureAutotypeShortcut(event, this.isMac);
 
     if (keys != null) {
       this.shortcutArray = keys;
-      this.setShortcutForm.controls.shortcut.setValue(formatAutotypeShortcut(keys));
+      this.setShortcutForm.controls.shortcut.setValue(formatAutotypeShortcut(keys, this.isMac));
       this.setShortcutForm.controls.shortcut.markAsDirty();
       this.setShortcutForm.controls.shortcut.updateValueAndValidity();
       this.shortcutChange.emit(keys);
@@ -177,7 +193,8 @@ export class AutotypeShortcutComponent {
         return null; // handled by required
       }
 
-      return autotypeGaShortcutFromText(value) != null
+      const shortcut = this.isMac ? value.replace(/\bcmd\b/gi, "Super") : value;
+      return autotypeGaShortcutFromText(shortcut) != null
         ? null
         : { invalidShortcut: { message: this.i18nService.t("invalidShortcut") } };
     };
