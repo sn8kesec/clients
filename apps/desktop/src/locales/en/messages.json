@@ -6712,6 +6712,9 @@
   "editAutotypeKeyboardModifiersDescription": {
     "message": "Include one or two of the following modifiers: Ctrl, Alt, Win, and a letter."
   },
+  "editAutotypeKeyboardModifiersDescriptionMac": {
+    "message": "Include one or two of the following modifiers: Ctrl, Alt, Cmd, and a letter."
+  },
   "invalidShortcut": {
     "message": "Invalid shortcut"
   },

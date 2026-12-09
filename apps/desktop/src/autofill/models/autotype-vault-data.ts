@@ -6,3 +6,10 @@ export interface AutotypeVaultData {
   username: string;
   password: string;
 }
+
+/**
+ * IPC payload returned by the renderer to execute a specific pending autotype request.
+ */
+export interface AutotypeExecuteRequest extends AutotypeVaultData {
+  requestId?: string;
+}
